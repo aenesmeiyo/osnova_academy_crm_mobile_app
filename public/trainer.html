@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Кабинет тренера — ОСНОВА</title>
+<link rel="icon" href="/assets/img/logo.webp" />
+<link rel="stylesheet" href="/assets/css/brand.css" />
+</head>
+<body>
+<header class="app-header">
+  <div class="wrap">
+    <a class="brand" href="/trainer.html">
+      <img src="/assets/img/logo.webp" alt="ОСНОВА" />
+      <span class="display">Основа · Тренер</span>
+    </a>
+    <div class="actions">
+      <span class="who" id="who"></span>
+      <button class="btn btn-outline-light btn-sm" onclick="openChangePasswordModal()">Сменить пароль</button>
+      <button class="btn btn-outline-light btn-sm" onclick="logout()">Выйти</button>
+    </div>
+  </div>
+</header>
+
+<div class="wrap" id="app-root">
+  <div class="empty-state">Загрузка…</div>
+</div>
+
+<script src="/assets/js/api.js"></script>
+<script src="/assets/js/trainer.js"></script>
+</body>
+</html>
