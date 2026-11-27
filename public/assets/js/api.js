@@ -96,18 +96,51 @@ function closeModal() {
   if (root) root.innerHTML = "";
 }
 
+async function logoutAll() {
+  try {
+    await api.post("/auth/logout-all");
+  } catch (e) {
+    alert(e.message || "Не удалось выйти на всех устройствах");
+    return;
+  }
+  window.location.href = "/";
+}
+
+const PASSWORD_MIN_LENGTH = 8;
+const PASSWORD_MAX_LENGTH = 128;
+
+// Те же правила, что и на сервере. Возвращает текст ошибки или "".
+function passwordProblem(password) {
+  if (!password || password.length < PASSWORD_MIN_LENGTH) return `Пароль слишком короткий (минимум ${PASSWORD_MIN_LENGTH} символов).`;
+  if (password.length > PASSWORD_MAX_LENGTH) return `Пароль слишком длинный (максимум ${PASSWORD_MAX_LENGTH} символов).`;
+  if (/^\d+$/.test(password) || /^(.)\1+$/.test(password)) return "Пароль слишком простой — добавьте буквы.";
+  return "";
+}
+
 function openChangePasswordModal() {
   showModal(`
     <h3 style="margin-top:0">Сменить пароль</h3>
     <div id="cp-error"></div>
-    <div class="field"><label>Текущий пароль</label><input type="password" id="cp-current" /></div>
-    <div class="field"><label>Новый пароль</label><input type="password" id="cp-new" /></div>
+    <div class="field"><label>Текущий пароль</label><input type="password" id="cp-current" autocomplete="current-password" /></div>
+    <div class="field">
+      <label>Новый пароль</label>
+      <input type="password" id="cp-new" autocomplete="new-password" maxlength="${PASSWORD_MAX_LENGTH}" />
+      <div class="side-note">Минимум ${PASSWORD_MIN_LENGTH} символов, не только цифры. После смены пароля на других устройствах нужно будет войти заново.</div>
+    </div>
     <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:18px">
       <button class="btn btn-outline-dark btn-sm" id="cp-cancel">Отмена</button>
       <button class="btn btn-red btn-sm" id="cp-save">Сохранить</button>
     </div>
+    <div style="border-top:1px solid var(--line);margin-top:22px;padding-top:16px">
+      <div class="side-note" style="margin:0 0 10px">Потеряли телефон или входили с чужого компьютера? Можно завершить все сеансы — и на этом устройстве тоже.</div>
+      <button class="btn btn-outline-dark btn-sm" id="cp-logout-all">Выйти на всех устройствах</button>
+    </div>
   `);
   document.getElementById("cp-cancel").addEventListener("click", closeModal);
+  document.getElementById("cp-logout-all").addEventListener("click", () => {
+    if (!confirm("Выйти из кабинета на всех устройствах, включая это?")) return;
+    logoutAll();
+  });
   document.getElementById("cp-save").addEventListener("click", async () => {
     const errorBox = document.getElementById("cp-error");
     const currentPassword = document.getElementById("cp-current").value;
@@ -116,12 +149,25 @@ function openChangePasswordModal() {
       errorBox.innerHTML = '<div class="alert alert-error">Заполните оба поля.</div>';
       return;
     }
+    const problem = passwordProblem(newPassword);
+    if (problem) {
+      errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(problem)}</div>`;
+      return;
+    }
     try {
       await api.post("/auth/change-password", { currentPassword, newPassword });
-      showModal('<div class="alert alert-success">Пароль изменён.</div><button class="btn btn-red btn-sm" id="cp-done">Понятно</button>');
+      showModal('<div class="alert alert-success">Пароль изменён. На всех остальных устройствах выполнен выход — там нужно будет войти с новым паролем.</div><button class="btn btn-red btn-sm" id="cp-done">Понятно</button>');
       document.getElementById("cp-done").addEventListener("click", closeModal);
     } catch (err) {
       errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(err.message)}</div>`;
     }
   });
 }
+
+// Кнопки в шапке кабинетов (без inline-обработчиков — их запрещает CSP).
+(function wireHeaderActions() {
+  const changePwBtn = document.getElementById("change-password-btn");
+  if (changePwBtn) changePwBtn.addEventListener("click", openChangePasswordModal);
+  const logoutBtn = document.getElementById("logout-btn");
+  if (logoutBtn) logoutBtn.addEventListener("click", logout);
+})();

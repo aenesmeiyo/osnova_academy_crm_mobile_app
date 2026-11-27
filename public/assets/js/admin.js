@@ -6,7 +6,9 @@ const ADMIN_STATE = {
   users: [],
   payments: [],
   programs: [],
-  currentTab: "applications",
+  slotsByGroup: {}, // groupId -> [слоты], подгружается во вкладке «Филиалы и группы»
+  currentTab: "summary",
+  user: null,
 };
 
 const STATUS_LIST = ["Новый", "В работе", "Принят", "Отказ"];
@@ -54,26 +56,36 @@ async function refreshAndRender() {
 
 function switchTab(tab) {
   ADMIN_STATE.currentTab = tab;
+  // расписание могло поменяться в других вкладках (слоты, группы) — перечитаем
+  if (tab === "schedule") scheduleCache = { from: null, items: null, error: null };
   document.querySelectorAll(".app-tab").forEach((btn) => {
-    btn.classList.toggle("active", btn.getAttribute("data-tab") === tab);
+    const active = btn.getAttribute("data-tab") === tab;
+    btn.classList.toggle("active", active);
+    // на телефоне вкладки прокручиваются — показываем выбранную
+    if (active) btn.scrollIntoView({ inline: "center", block: "nearest" });
   });
   renderTab();
 }
 
 function renderTab() {
   const root = document.getElementById("tab-content");
+  if (ADMIN_STATE.currentTab === "summary") return renderSummaryTab(root);
   if (ADMIN_STATE.currentTab === "applications") return renderApplicationsTab(root);
   if (ADMIN_STATE.currentTab === "attendance") return renderAttendanceTab(root);
   if (ADMIN_STATE.currentTab === "children") return renderChildrenTab(root);
   if (ADMIN_STATE.currentTab === "pricing") return renderPricingTab(root);
   if (ADMIN_STATE.currentTab === "org") return renderOrgTab(root);
   if (ADMIN_STATE.currentTab === "staff") return renderStaffTab(root);
+  if (ADMIN_STATE.currentTab === "schedule") return renderScheduleTab(root);
+  if (ADMIN_STATE.currentTab === "audit") return renderAuditTab(root);
 }
 
 async function init() {
   const user = await requireRole(["admin"]);
   if (!user) return;
   document.getElementById("who").textContent = `${user.fio || user.username} · Администратор`;
+  ADMIN_STATE.user = user;
+  initNotificationsButton(user);
 
   document.querySelectorAll(".app-tab").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
@@ -86,6 +98,189 @@ async function init() {
     return;
   }
   renderTab();
+}
+
+/* ================================================================ Сводка */
+
+let summaryExport = null; // выбранные даты/месяц в панели «Выгрузка в Excel»
+
+function summaryTileHtml(num, label, opts) {
+  opts = opts || {};
+  const tag = opts.go ? "button" : "div";
+  return `<${tag} class="stat-tile ${opts.warn ? "warn" : ""}" ${opts.go ? `type="button" data-summary-go="${escapeHtml(opts.go)}"` : ""}>
+      <div class="num">${escapeHtml(num)}</div>
+      <div class="lbl">${escapeHtml(label)}</div>
+    </${tag}>`;
+}
+
+function attendanceBarsHtml(rows) {
+  if (!rows || !rows.length) return '<div class="side-note">Групп пока нет.</div>';
+  return rows
+    .map((r) => {
+      const hasRate = r.rate !== null && r.rate !== undefined;
+      const rate = hasRate ? Math.max(0, Math.min(100, Number(r.rate) || 0)) : 0;
+      return `
+      <div class="bar-row">
+        <div class="bar-head">
+          <span>${escapeHtml(r.groupName)}</span>
+          <span class="side-note" style="margin:0">${hasRate ? `${rate}% · ${escapeHtml(r.present)} из ${escapeHtml(r.total)}` : "нет данных"}</span>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width:${rate}%"></div></div>
+      </div>`;
+    })
+    .join("");
+}
+
+function exportPanelHtml(period) {
+  const today = schedTodayIso();
+  if (!summaryExport) summaryExport = { from: addDaysIso(today, -30), to: today, period };
+  const e = summaryExport;
+  return `
+    <div class="panel">
+      <h3 style="font-size:16px;margin:0 0 6px">Выгрузка в Excel</h3>
+      <div class="side-note" style="margin:0 0 6px">Файлы CSV открываются в Excel (разделитель «;»).</div>
+      <div class="export-row">
+        <div class="export-title">Дети и родители</div>
+        <a class="btn btn-outline-dark btn-sm" href="/api/export/children.csv" download>Скачать</a>
+      </div>
+      <div class="export-row">
+        <div class="export-title">Оплата за месяц</div>
+        <div class="field"><label for="exp-period">Месяц</label><input type="month" id="exp-period" value="${escapeHtml(e.period)}" /></div>
+        <a class="btn btn-outline-dark btn-sm" id="exp-payments" href="#" download>Скачать</a>
+      </div>
+      <div class="export-row">
+        <div class="export-title">Посещаемость за период</div>
+        <div class="field"><label for="exp-from">С</label><input type="date" id="exp-from" value="${escapeHtml(e.from)}" /></div>
+        <div class="field"><label for="exp-to">По</label><input type="date" id="exp-to" value="${escapeHtml(e.to)}" /></div>
+        <a class="btn btn-outline-dark btn-sm" id="exp-attendance" href="#" download>Скачать</a>
+      </div>
+    </div>`;
+}
+
+function wireExportPanel() {
+  const update = () => {
+    summaryExport = {
+      period: document.getElementById("exp-period").value,
+      from: document.getElementById("exp-from").value,
+      to: document.getElementById("exp-to").value,
+    };
+    document.getElementById("exp-payments").href = `/api/export/payments.csv?period=${encodeURIComponent(summaryExport.period)}`;
+    document.getElementById("exp-attendance").href =
+      `/api/export/attendance.csv?from=${encodeURIComponent(summaryExport.from)}&to=${encodeURIComponent(summaryExport.to)}`;
+  };
+  ["exp-period", "exp-from", "exp-to"].forEach((id) => {
+    document.getElementById(id).addEventListener("change", update);
+    document.getElementById(id).addEventListener("input", update);
+  });
+  // пустые поля — не даём скачать «кривой» файл
+  document.getElementById("exp-payments").addEventListener("click", (ev) => {
+    if (!summaryExport.period) { ev.preventDefault(); alert("Выберите месяц."); }
+  });
+  document.getElementById("exp-attendance").addEventListener("click", (ev) => {
+    if (!summaryExport.from || !summaryExport.to) { ev.preventDefault(); alert("Укажите обе даты."); }
+    else if (summaryExport.from > summaryExport.to) { ev.preventDefault(); alert("Дата «с» позже даты «по»."); }
+  });
+  update();
+}
+
+async function renderSummaryTab(root) {
+  root.innerHTML = '<div class="empty-state">Загружаем сводку…</div>';
+  let d;
+  let announcements = [];
+  let annError = "";
+  try {
+    [d, announcements] = await Promise.all([
+      api.get("/dashboard"),
+      api.get("/announcements").catch((e) => {
+        annError = e.message;
+        return [];
+      }),
+    ]);
+  } catch (e) {
+    if (ADMIN_STATE.currentTab === "summary") {
+      root.innerHTML = `<div class="alert alert-error">Не удалось загрузить сводку: ${escapeHtml(e.message)}</div>`;
+    }
+    return;
+  }
+  if (ADMIN_STATE.currentTab !== "summary") return; // успели переключить вкладку
+
+  const monthName = monthNameOfPeriod(d.period);
+  const noSchedule = d.groupsWithoutSchedule || [];
+  const me = ADMIN_STATE.user;
+
+  root.innerHTML = `
+    <div class="stat-grid">
+      ${summaryTileHtml(d.newApplications, "новые заявки", { go: "applications", warn: d.newApplications > 0 })}
+      ${summaryTileHtml(d.childrenTotal, "детей всего", { go: "children" })}
+      ${summaryTileHtml(d.childrenWithoutGroup, "без группы", { go: "nogroup", warn: d.childrenWithoutGroup > 0 })}
+      ${summaryTileHtml(d.debtorsCount, `должники за ${monthName}`, { go: "debtors", warn: d.debtorsCount > 0 })}
+      ${summaryTileHtml(d.lessonsToday, "занятий сегодня", { go: "schedule" })}
+      ${summaryTileHtml(d.absencesToday, "предупредили, что не придут сегодня")}
+    </div>
+
+    <div class="summary-cols">
+      <div class="panel">
+        <h3 style="font-size:16px;margin:0 0 6px">Посещаемость за 30 дней</h3>
+        ${attendanceBarsHtml(d.attendance30)}
+      </div>
+      <div>
+        <div class="panel" style="margin-bottom:20px">
+          <h3 style="font-size:16px;margin:0 0 6px">Группы без расписания</h3>
+          ${
+            noSchedule.length
+              ? `${noSchedule.map((g) => `<div class="list-line"><span>${escapeHtml(g.name)}</span></div>`).join("")}
+                 <button class="btn btn-outline-dark btn-sm" data-summary-go="org" style="margin-top:10px">Настроить в «Филиалы и группы»</button>`
+              : '<div class="side-note">У всех групп есть регулярные занятия.</div>'
+          }
+        </div>
+        ${exportPanelHtml(d.period || currentPeriod())}
+      </div>
+    </div>
+
+    <div class="panel" id="summary-ann">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:6px">
+        <h3 style="font-size:16px;margin:0">Объявления</h3>
+        <button class="btn btn-red btn-sm" id="summary-new-ann">+ Новое объявление</button>
+      </div>
+      ${annError ? `<div class="alert alert-error">${escapeHtml(annError)}</div>` : ""}
+      ${
+        announcements.length
+          ? announcementsHtml(announcements, { canDelete: (a) => !!me && (me.role === "admin" || a.authorId === me.id) })
+          : '<div class="side-note">Объявлений пока нет. Объявление увидят родители (и тренеры) в своих кабинетах и получат уведомление.</div>'
+      }
+    </div>
+  `;
+
+  root.querySelectorAll("[data-summary-go]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const go = btn.getAttribute("data-summary-go");
+      let tab = go;
+      if (go === "applications") {
+        applicationsFilter = d.newApplications > 0 ? "Новый" : "Все";
+      } else if (go === "children" || go === "nogroup" || go === "debtors") {
+        tab = "children";
+        childrenSearch = "";
+        childrenBranchFilter = "";
+        childrenGroupFilter = go === "nogroup" ? CHILDREN_NO_GROUP : "";
+        if (go === "debtors") {
+          debtorsPeriod = d.period || currentPeriod();
+          debtorsOpen = true;
+        }
+      }
+      btn.disabled = true;
+      // данные вкладок грузились при открытии страницы — обновим, чтобы совпадали со сводкой
+      loadAll().catch(() => {}).then(() => switchTab(tab));
+    });
+  });
+  wireExportPanel();
+  wireAnnouncementDeletes(document.getElementById("summary-ann"), () => renderSummaryTab(root));
+  document.getElementById("summary-new-ann").addEventListener("click", () => {
+    const groups = ADMIN_STATE.groups.map((g) => {
+      const b = branchById(g.branchId);
+      return { id: g.id, name: g.name, hint: b ? b.name : "" };
+    });
+    openAnnouncementModal(groups, { allowAcademy: true, onDone: () => renderSummaryTab(root) });
+  });
 }
 
 /* ================================================================ Заявки */
@@ -322,11 +517,13 @@ function openAcceptModal(app) {
            <div id="accept-account-fields">
              <div class="field">
                <label>Логин родителя</label>
-               <input type="text" id="accept-username" value="${suggestUsername(app)}" />
+               <input type="text" id="accept-username" value="${escapeHtml(suggestUsername(app))}" maxlength="50" />
+               <div class="side-note">${escapeHtml(USERNAME_HINT)}</div>
              </div>
              <div class="field">
                <label>Пароль</label>
-               <input type="text" id="accept-password" value="${suggestPassword()}" />
+               <input type="text" id="accept-password" value="${escapeHtml(suggestPassword())}" maxlength="128" />
+               <div class="side-note">Минимум 8 символов, не только цифры.</div>
              </div>
            </div>`
     }
@@ -358,6 +555,15 @@ function openAcceptModal(app) {
       payload.createParentAccount = true;
       payload.parentUsername = document.getElementById("accept-username").value.trim();
       payload.parentPassword = document.getElementById("accept-password").value;
+      if (!USERNAME_RE.test(payload.parentUsername)) {
+        errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(USERNAME_HINT)}</div>`;
+        return;
+      }
+      const pwProblem = passwordProblem(payload.parentPassword);
+      if (pwProblem) {
+        errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(pwProblem)}</div>`;
+        return;
+      }
     }
     try {
       const result = await api.post(`/applications/${app.id}/accept`, payload);
@@ -381,13 +587,33 @@ function openAcceptModal(app) {
   });
 }
 
+// Логин должен подходить под ^[A-Za-z0-9._-]{3,50}$ (проверка на сервере).
 function suggestUsername(app) {
   const digits = (app.phone || "").replace(/\D/g, "").slice(-6);
-  const base = (app.parentFio || "user").split(" ")[0].toLowerCase();
-  return translitBase(base) + (digits || "");
+  const firstWord = (app.parentFio || "").trim().split(/\s+/)[0] || "";
+  let base = translitBase(firstWord).slice(0, 30);
+  if (base.length < 3) base = "parent";
+  return (base + digits).slice(0, 50);
+}
+const USERNAME_RE = /^[A-Za-z0-9._-]{3,50}$/;
+const USERNAME_HINT = "Логин: от 3 до 50 символов — латинские буквы, цифры, точка, дефис, подчёркивание.";
+
+// Без похожих символов (0/O/o, 1/l/I), чтобы пароль было легко продиктовать.
+const PASSWORD_ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function randomIndex(max) {
+  // равномерно, без смещения по модулю
+  const limit = Math.floor(256 / max) * max;
+  const buf = new Uint8Array(1);
+  do { crypto.getRandomValues(buf); } while (buf[0] >= limit);
+  return buf[0] % max;
 }
 function suggestPassword() {
-  return Math.random().toString(36).slice(-8);
+  const length = 12;
+  for (;;) {
+    let pw = "";
+    for (let i = 0; i < length; i++) pw += PASSWORD_ALPHABET[randomIndex(PASSWORD_ALPHABET.length)];
+    if (/[A-Za-z]/.test(pw) && /\d/.test(pw)) return pw;
+  }
 }
 function translitBase(s) {
   const map = { а:"a",б:"b",в:"v",г:"g",д:"d",е:"e",ё:"e",ж:"zh",з:"z",и:"i",й:"y",к:"k",л:"l",м:"m",н:"n",о:"o",п:"p",р:"r",с:"s",т:"t",у:"u",ф:"f",х:"h",ц:"c",ч:"ch",ш:"sh",щ:"sch",ъ:"",ы:"y",ь:"",э:"e",ю:"yu",я:"ya" };
@@ -398,6 +624,7 @@ function translitBase(s) {
 
 let attendanceSelectedBranch = null;
 let attendanceSelectedGroup = null;
+let adminAttendanceDate = null; // выбранная дата (сохраняется при смене группы и при переходе из расписания)
 
 function renderAttendanceTab(root) {
   if (!attendanceSelectedBranch && ADMIN_STATE.branches[0]) {
@@ -439,7 +666,7 @@ function renderAttendanceTab(root) {
 }
 
 function adminTodayIso() {
-  return new Date().toISOString().slice(0, 10);
+  return schedTodayIso();
 }
 
 function renderAdminAttendanceEditor() {
@@ -447,7 +674,7 @@ function renderAdminAttendanceEditor() {
   const group = groupById(attendanceSelectedGroup);
   const branch = group ? branchById(group.branchId) : null;
   const roster = ADMIN_STATE.children.filter((c) => c.groupId === attendanceSelectedGroup);
-  const date = container.dataset.date || adminTodayIso();
+  const date = adminAttendanceDate || adminTodayIso();
 
   container.innerHTML = `
     <div class="panel">
@@ -457,7 +684,7 @@ function renderAdminAttendanceEditor() {
           <div class="side-note">${escapeHtml(branch ? branch.name : "")}</div>
         </div>
         <div class="field" style="margin:0">
-          <input type="date" id="admin-att-date" value="${date}" max="${adminTodayIso()}" />
+          <input type="date" id="admin-att-date" value="${escapeHtml(date)}" max="${escapeHtml(adminTodayIso())}" />
         </div>
       </div>
       <div id="admin-roster-box"></div>
@@ -466,7 +693,8 @@ function renderAdminAttendanceEditor() {
   `;
 
   document.getElementById("admin-att-date").addEventListener("change", (e) => {
-    container.dataset.date = e.target.value;
+    if (!e.target.value) return;
+    adminAttendanceDate = e.target.value;
     loadAdminRoster(attendanceSelectedGroup, e.target.value, roster);
   });
 
@@ -481,13 +709,16 @@ async function loadAdminRoster(groupId, date, roster) {
     return;
   }
   box.innerHTML = '<div class="empty-state">Загружаем отметки…</div>';
-  let saved = {};
-  try {
-    saved = await api.get(`/attendance?groupId=${encodeURIComponent(groupId)}&date=${encodeURIComponent(date)}`);
-  } catch (e) {
-    saved = {};
-  }
+  const [saved, absences] = await Promise.all([
+    api.get(`/attendance?groupId=${encodeURIComponent(groupId)}&date=${encodeURIComponent(date)}`).catch(() => ({})),
+    fetchAbsenceMap(groupId, date),
+  ]);
+  if (!document.body.contains(box)) return;
   const draft = { ...saved };
+  // Предупредившие об отсутствии — «не был(а)», только для ещё не сохранённых отметок.
+  roster.forEach((c) => {
+    if (absences[c.id] && !Object.prototype.hasOwnProperty.call(saved, c.id)) draft[c.id] = false;
+  });
 
   function renderRoster() {
     const presentCount = Object.values(draft).filter(Boolean).length;
@@ -499,10 +730,17 @@ async function loadAdminRoster(groupId, date, roster) {
             .map(
               (c) => `
             <tr>
-              <td>${escapeHtml(c.fio)}</td>
+              <td>
+                ${escapeHtml(c.fio)}
+                ${
+                  absences[c.id]
+                    ? `<div><span class="absence-mark">предупредили</span>${absences[c.id].reason ? ` <span class="side-note">${escapeHtml(absences[c.id].reason)}</span>` : ""}</div>`
+                    : ""
+                }
+              </td>
               <td>${escapeHtml(c.phone || "—")}</td>
               <td style="text-align:right">
-                <span class="present-toggle ${draft[c.id] ? "on" : "off"}" data-child="${c.id}">${draft[c.id] ? "Был(а)" : "Не был(а)"}</span>
+                <span class="present-toggle ${draft[c.id] ? "on" : "off"}" data-child="${escapeHtml(c.id)}">${draft[c.id] ? "Был(а)" : "Не был(а)"}</span>
               </td>
             </tr>`
             )
@@ -570,78 +808,679 @@ function periodLabelAdmin(period) {
   return `${months[parseInt(m, 10)] || m} ${y}`;
 }
 
+let childrenSearch = "";
+let childrenBranchFilter = "";
+let childrenGroupFilter = ""; // "" — все группы, CHILDREN_NO_GROUP — без группы, иначе id группы
+const CHILDREN_NO_GROUP = "__none__";
+const CHILD_GENDERS = ["Мужской", "Женский"];
+const CHILD_PHONE_RE = /^\+?[\d\s()\-]{5,25}$/;
+
+// <option>-ы групп, сгруппированные по филиалам через <optgroup>.
+// leadingHtml — готовые <option> в начале списка (например «— без группы —»).
+function groupOptionsHtml(selectedId, leadingHtml, branchFilter) {
+  const sections = ADMIN_STATE.branches
+    .filter((b) => !branchFilter || b.id === branchFilter)
+    .map((b) => ({ label: b.name, groups: ADMIN_STATE.groups.filter((g) => g.branchId === b.id) }));
+  if (!branchFilter) {
+    const orphans = ADMIN_STATE.groups.filter((g) => !branchById(g.branchId));
+    if (orphans.length) sections.push({ label: "Без филиала", groups: orphans });
+  }
+  return (
+    (leadingHtml || "") +
+    sections
+      .filter((s) => s.groups.length)
+      .map(
+        (s) => `<optgroup label="${escapeHtml(s.label)}">${s.groups
+          .map((g) => `<option value="${escapeHtml(g.id)}" ${g.id === selectedId ? "selected" : ""}>${escapeHtml(g.name)}</option>`)
+          .join("")}</optgroup>`
+      )
+      .join("")
+  );
+}
+
+function groupSelectHtml(id, selectedId, attrs) {
+  return `<select ${id ? `id="${id}"` : ""} ${attrs || ""}>${groupOptionsHtml(
+    selectedId,
+    `<option value="" ${!selectedId || !groupById(selectedId) ? "selected" : ""}>— без группы —</option>`
+  )}</select>`;
+}
+
+function parentAccountOptionsHtml(selectedId) {
+  const parents = ADMIN_STATE.users
+    .filter((u) => u.role === "parent")
+    .sort((a, b) => (a.fio || a.username).localeCompare(b.fio || b.username, "ru"));
+  return (
+    `<option value="" ${!selectedId ? "selected" : ""}>— не привязан —</option>` +
+    parents
+      .map((u) => `<option value="${escapeHtml(u.id)}" ${u.id === selectedId ? "selected" : ""}>${escapeHtml(u.fio || "без ФИО")} (${escapeHtml(u.username)})</option>`)
+      .join("")
+  );
+}
+
+function groupPlaceText(groupId) {
+  const group = groupById(groupId);
+  if (!group) return "без группы";
+  const branch = branchById(group.branchId);
+  return `«${group.name}»${branch ? " — " + branch.name : ""}`;
+}
+
+function formatDobRu(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || "");
+  if (!m) return "";
+  const now = new Date();
+  let age = now.getFullYear() - +m[1];
+  if (now.getMonth() + 1 < +m[2] || (now.getMonth() + 1 === +m[2] && now.getDate() < +m[3])) age--;
+  return `${m[3]}.${m[2]}.${m[1]}${age >= 0 && age < 30 ? ` (${age} ${ageWord(age)})` : ""}`;
+}
+function ageWord(n) {
+  const n10 = n % 10, n100 = n % 100;
+  if (n10 === 1 && n100 !== 11) return "год";
+  if (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) return "года";
+  return "лет";
+}
+function telHref(phone) {
+  return "tel:" + String(phone || "").replace(/[^\d+]/g, "");
+}
+
+function filteredChildren() {
+  const q = childrenSearch.trim().toLowerCase();
+  const qDigits = q.replace(/\D/g, "");
+  return ADMIN_STATE.children.filter((c) => {
+    const group = groupById(c.groupId);
+    if (childrenGroupFilter === CHILDREN_NO_GROUP) {
+      if (group) return false; // «Без группы» — филиал тут не применим
+    } else {
+      if (childrenBranchFilter && (!group || group.branchId !== childrenBranchFilter)) return false;
+      if (childrenGroupFilter && c.groupId !== childrenGroupFilter) return false;
+    }
+    if (!q) return true;
+    const parent = c.parentUserId ? userById(c.parentUserId) : null;
+    const text = [c.fio, c.parentFio, parent ? parent.fio : "", parent ? parent.username : "", c.phone].join(" ").toLowerCase();
+    if (text.includes(q)) return true;
+    // телефон ищем по цифрам, чтобы «+7 900» находило «8 (900) …»
+    return qDigits.length >= 3 && String(c.phone || "").replace(/\D/g, "").includes(qDigits);
+  });
+}
+
 function renderChildrenTab(root) {
-  if (ADMIN_STATE.children.length === 0) {
-    root.innerHTML = '<div class="empty-state">Пока нет ни одного ребёнка. Зачислите заявку во вкладке «Заявки».</div>';
-    return;
+  if (childrenBranchFilter && !branchById(childrenBranchFilter)) childrenBranchFilter = "";
+  if (
+    childrenGroupFilter &&
+    childrenGroupFilter !== CHILDREN_NO_GROUP &&
+    !ADMIN_STATE.groups.some((g) => g.id === childrenGroupFilter && (!childrenBranchFilter || g.branchId === childrenBranchFilter))
+  ) {
+    childrenGroupFilter = "";
   }
 
-  root.innerHTML = `<div id="children-list"></div>`;
-  const list = document.getElementById("children-list");
+  root.innerHTML = `
+    <div id="debtors-box" style="margin-bottom:18px"></div>
+    <div class="toolbar children-toolbar">
+      <input type="text" id="children-search" placeholder="Поиск: ребёнок, родитель, телефон" value="${escapeHtml(childrenSearch)}" />
+      <select id="children-branch" aria-label="Филиал">
+        <option value="">Все филиалы</option>
+        ${ADMIN_STATE.branches.map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === childrenBranchFilter ? "selected" : ""}>${escapeHtml(b.name)}</option>`).join("")}
+      </select>
+      <select id="children-group" aria-label="Группа">
+        ${groupOptionsHtml(
+          childrenGroupFilter,
+          `<option value="" ${!childrenGroupFilter ? "selected" : ""}>Все группы</option>
+           <option value="${CHILDREN_NO_GROUP}" ${childrenGroupFilter === CHILDREN_NO_GROUP ? "selected" : ""}>Без группы</option>`,
+          childrenBranchFilter
+        )}
+      </select>
+      <span class="children-count" id="children-count"></span>
+      <button class="btn btn-red btn-sm" id="add-child-btn">+ Добавить ребёнка</button>
+    </div>
+    <div id="children-list"></div>
+  `;
 
-  ADMIN_STATE.children.forEach((child) => {
-    const group = groupById(child.groupId);
-    const branch = group ? branchById(group.branchId) : null;
-    const parent = child.parentUserId ? userById(child.parentUserId) : null;
-    const isOpen = childrenOpenId === child.id;
-    const childPayments = ADMIN_STATE.payments.filter((p) => p.childId === child.id).sort((a, b) => (a.period < b.period ? 1 : -1));
+  document.getElementById("children-search").addEventListener("input", (e) => {
+    childrenSearch = e.target.value;
+    renderChildrenList();
+  });
+  document.getElementById("children-branch").addEventListener("change", (e) => {
+    childrenBranchFilter = e.target.value;
+    if (childrenGroupFilter === CHILDREN_NO_GROUP) childrenGroupFilter = "";
+    renderChildrenTab(root);
+  });
+  document.getElementById("children-group").addEventListener("change", (e) => {
+    childrenGroupFilter = e.target.value;
+    renderChildrenList();
+  });
+  document.getElementById("add-child-btn").addEventListener("click", () => {
+    const presetGroup = childrenGroupFilter && childrenGroupFilter !== CHILDREN_NO_GROUP ? childrenGroupFilter : "";
+    openChildModal(null, { groupId: presetGroup });
+  });
 
-    const card = document.createElement("div");
-    card.className = "app-card";
-    card.innerHTML = `
-      <div class="app-card-head">
-        <span class="num display" style="font-size:15px">${escapeHtml(child.fio)}</span>
-        <span class="meta">${group ? escapeHtml(group.name) : "без группы"}${branch ? " · " + escapeHtml(branch.name) : ""}</span>
+  renderChildrenList();
+  loadDebtorsBox();
+}
+
+/* ---- должники за месяц ---- */
+
+let debtorsPeriod = null; // "ГГГГ-ММ"; по умолчанию текущий месяц
+let debtorsOpen = false; // развернут ли список
+let debtorsMessage = ""; // html результата «Напомнить должникам»
+
+async function loadDebtorsBox() {
+  const box = document.getElementById("debtors-box");
+  if (!box) return;
+  const period = debtorsPeriod || currentPeriod();
+  let list;
+  let error = "";
+  try {
+    list = await api.get(`/payments/debtors?period=${encodeURIComponent(period)}`);
+  } catch (e) {
+    error = e.message;
+  }
+  // пока грузили, могли сменить месяц или вкладку
+  if (!document.body.contains(box) || (debtorsPeriod || currentPeriod()) !== period) return;
+  renderDebtorsBox(box, period, list || [], error);
+}
+
+function renderDebtorsBox(box, period, list, error) {
+  const withAccount = list.filter((d) => d.hasParentAccount).length;
+  box.innerHTML = `
+    <div class="panel">
+      <div class="toolbar" style="margin-bottom:${debtorsOpen || debtorsMessage || error ? "12px" : "0"}">
+        <h3 style="font-size:16px;margin:0">Должники за ${escapeHtml(monthNameOfPeriod(period))}</h3>
+        <span class="badge ${list.length ? "badge-unpaid" : "badge-paid"}">${error ? "—" : list.length}</span>
+        <input type="month" id="debtors-period" value="${escapeHtml(period)}" aria-label="Месяц" style="width:auto;max-width:180px" />
+        <span style="display:flex;gap:8px;flex-wrap:wrap;margin-left:auto">
+          ${list.length ? `<button class="btn btn-outline-dark btn-sm" id="debtors-toggle">${debtorsOpen ? "Скрыть список" : "Показать список"}</button>` : ""}
+          <button class="btn btn-red btn-sm" id="debtors-remind" ${withAccount ? "" : "disabled"}>Напомнить должникам</button>
+        </span>
       </div>
-      <div class="card-foot">
-        <div class="foot-row">
-          <span class="label">Родитель</span>
-          <span style="padding-top:8px;font-size:13.5px">${escapeHtml(child.parentFio || "—")}${parent ? ` — аккаунт <b>${escapeHtml(parent.username)}</b>` : " — аккаунт не создан"}</span>
-        </div>
-        <div class="foot-row">
-          <span class="label">Телефон</span>
-          <span style="padding-top:8px;font-size:13.5px">${escapeHtml(child.phone || "—")}</span>
-        </div>
-        <div class="foot-row">
-          <button class="btn btn-outline-dark btn-sm" data-role="toggle-payments">${isOpen ? "Скрыть оплату" : "Оплата и посещаемость"}</button>
-        </div>
-        ${isOpen ? `
-          <div style="margin-top:14px">
-            <h4 style="font-size:13.5px;margin:0 0 8px">Оплата по месяцам</h4>
-            ${childPayments.length ? `
+      ${error ? `<div class="alert alert-error">${escapeHtml(error)}</div>` : ""}
+      ${debtorsMessage}
+      ${
+        debtorsOpen && list.length
+          ? list
+              .map(
+                (d) => `
+          <div class="list-line" style="flex-wrap:wrap">
+            <span style="flex:1 1 200px;min-width:0">
+              <button type="button" class="child-name-link" data-debtor="${escapeHtml(d.childId)}">${escapeHtml(d.fio)}</button>
+              <span class="side-note"> · ${escapeHtml(d.groupName || "")}</span>
+            </span>
+            <span style="display:flex;gap:6px;flex-wrap:wrap">
+              <span class="badge ${PAYMENT_STATUS_CLASS[d.status] || "badge-unpaid"}">${escapeHtml(d.status)}</span>
+              ${d.hasParentAccount ? "" : '<span class="badge badge-nogroup">нет аккаунта родителя</span>'}
+            </span>
+          </div>`
+              )
+              .join("")
+          : ""
+      }
+      ${
+        !error && !list.length
+          ? '<div class="side-note" style="margin-top:8px">Все дети в группах оплатили этот месяц.</div>'
+          : !error && withAccount < list.length
+          ? `<div class="side-note" style="margin-top:8px">Напоминание получат только родители с аккаунтом: ${withAccount} из ${list.length}.</div>`
+          : ""
+      }
+    </div>`;
+
+  document.getElementById("debtors-period").addEventListener("change", (e) => {
+    if (!e.target.value) return;
+    debtorsPeriod = e.target.value;
+    debtorsMessage = "";
+    loadDebtorsBox();
+  });
+  const toggle = document.getElementById("debtors-toggle");
+  if (toggle) {
+    toggle.addEventListener("click", () => {
+      debtorsOpen = !debtorsOpen;
+      renderDebtorsBox(box, period, list, error);
+    });
+  }
+  box.querySelectorAll("[data-debtor]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const child = ADMIN_STATE.children.find((c) => c.id === btn.getAttribute("data-debtor"));
+      if (!child) return;
+      childrenSearch = child.fio;
+      childrenBranchFilter = "";
+      childrenGroupFilter = "";
+      childrenOpenId = child.id;
+      renderChildrenTab(document.getElementById("tab-content"));
+    });
+  });
+  const remindBtn = document.getElementById("debtors-remind");
+  remindBtn.addEventListener("click", async () => {
+    if (!confirm(`Отправить напоминание об оплате за ${monthNameOfPeriod(period)} родителям должников (${withAccount})?`)) return;
+    remindBtn.disabled = true;
+    try {
+      const res = await api.post("/payments/remind", { period });
+      debtorsMessage = `<div class="alert alert-success">Напоминание отправлено. Получили родителей: ${escapeHtml(res.sent)}.</div>`;
+    } catch (e) {
+      // 429 — уже напоминали недавно: это не ошибка, а подсказка
+      debtorsMessage = `<div class="alert ${e.status === 429 ? "alert-info" : "alert-error"}">${escapeHtml(e.message)}</div>`;
+    }
+    renderDebtorsBox(box, period, list, error);
+  });
+}
+
+function renderChildrenList() {
+  const list = document.getElementById("children-list");
+  const counter = document.getElementById("children-count");
+  if (!list || !counter) return;
+  const total = ADMIN_STATE.children.length;
+  const shown = filteredChildren();
+  counter.textContent = `Показано ${shown.length} из ${total}`;
+  list.innerHTML = "";
+  if (total === 0) {
+    list.innerHTML = '<div class="empty-state">Пока нет ни одного ребёнка. Зачислите заявку во вкладке «Заявки» или нажмите «+ Добавить ребёнка».</div>';
+    return;
+  }
+  if (shown.length === 0) {
+    list.innerHTML = '<div class="empty-state">Никого не нашли — измените поиск или фильтры.</div>';
+    return;
+  }
+  shown.forEach((child) => list.appendChild(childCardElement(child)));
+}
+
+function childCardElement(child) {
+  const group = groupById(child.groupId);
+  const branch = group ? branchById(group.branchId) : null;
+  const parent = child.parentUserId ? userById(child.parentUserId) : null;
+  const isOpen = childrenOpenId === child.id;
+  const childPayments = ADMIN_STATE.payments.filter((p) => p.childId === child.id).sort((a, b) => (a.period < b.period ? 1 : -1));
+  const childInfo = [formatDobRu(child.dob), child.gender].filter(Boolean).join(" · ");
+
+  const card = document.createElement("div");
+  card.className = "app-card child-card";
+  card.innerHTML = `
+    <div class="app-card-head">
+      <span class="num display" style="font-size:15px">${escapeHtml(child.fio)}</span>
+      ${
+        group
+          ? `<span class="meta">${escapeHtml(group.name)}${branch ? " · " + escapeHtml(branch.name) : ""}</span>`
+          : '<span class="badge badge-nogroup">без группы</span>'
+      }
+    </div>
+    <div class="card-foot">
+      ${childInfo ? `<div class="foot-row"><span class="label">Ребёнок</span><span class="foot-value">${escapeHtml(childInfo)}</span></div>` : ""}
+      <div class="foot-row">
+        <span class="label">Родитель</span>
+        <span class="foot-value">
+          ${escapeHtml(child.parentFio || "—")}
+          ${child.phone ? ` · <a href="${escapeHtml(telHref(child.phone))}">${escapeHtml(child.phone)}</a>` : ""}
+          ${child.email ? ` · ${escapeHtml(child.email)}` : ""}
+        </span>
+      </div>
+      <div class="foot-row">
+        <span class="label">Аккаунт</span>
+        <span class="foot-value">${
+          parent
+            ? `<span class="badge badge-paid">есть</span> <b>${escapeHtml(parent.username)}</b>${parent.fio ? " · " + escapeHtml(parent.fio) : ""}`
+            : '<span class="badge badge-unpaid">не создан</span>'
+        }</span>
+      </div>
+      <div class="foot-row child-actions">
+        <button class="btn btn-outline-dark btn-sm" data-role="edit-child">Изменить</button>
+        <button class="btn btn-outline-dark btn-sm" data-role="move-child">Перевести в группу</button>
+        <button class="btn btn-outline-dark btn-sm" data-role="toggle-payments">${isOpen ? "Скрыть оплату" : "Оплата и посещаемость"}</button>
+        <button class="btn btn-outline-dark btn-sm" data-role="child-notes">Заметки</button>
+        ${!child.parentUserId ? '<button class="btn btn-outline-dark btn-sm" data-role="create-parent">Создать аккаунт родителя</button>' : ""}
+        <button class="btn btn-outline-dark btn-sm" data-role="delete-child">Удалить</button>
+      </div>
+      ${isOpen ? `
+        <div style="margin-top:14px">
+          <h4 style="font-size:13.5px;margin:0 0 8px">Оплата по месяцам</h4>
+          ${childPayments.length ? `
+            <div class="table-scroll">
               <table class="simple-table" style="margin-bottom:14px">
                 <thead><tr><th>Период</th><th>Сумма</th><th>Статус</th><th>Комментарий</th></tr></thead>
                 <tbody>
                   ${childPayments.map((p) => `
                     <tr>
                       <td>${escapeHtml(periodLabelAdmin(p.period))}</td>
-                      <td>${p.amount ? p.amount + " ₽" : "—"}</td>
+                      <td>${p.amount ? escapeHtml(p.amount) + " ₽" : "—"}</td>
                       <td><span class="badge ${PAYMENT_STATUS_CLASS[p.status] || ""}">${escapeHtml(p.status)}</span></td>
                       <td>${escapeHtml(p.note || "—")}</td>
                     </tr>`).join("")}
                 </tbody>
-              </table>` : '<div class="side-note" style="margin-bottom:14px">Оплат ещё не зафиксировано.</div>'}
-            <button class="btn btn-red btn-sm" data-role="add-payment">Добавить / изменить оплату</button>
+              </table>
+            </div>` : '<div class="side-note" style="margin-bottom:14px">Оплат ещё не зафиксировано.</div>'}
+          <button class="btn btn-red btn-sm" data-role="add-payment">Добавить / изменить оплату</button>
 
-            <h4 style="font-size:13.5px;margin:18px 0 8px">Посещаемость</h4>
-            <div data-role="attendance-history"><div class="side-note">Загружаем…</div></div>
-          </div>
-        ` : ""}
+          <h4 style="font-size:13.5px;margin:18px 0 8px">Посещаемость</h4>
+          <div data-role="attendance-history"><div class="side-note">Загружаем…</div></div>
+        </div>
+      ` : ""}
+    </div>
+  `;
+
+  card.querySelector('[data-role="edit-child"]').addEventListener("click", () => openChildModal(child));
+  card.querySelector('[data-role="move-child"]').addEventListener("click", () => openMoveChildModal(child));
+  card.querySelector('[data-role="delete-child"]').addEventListener("click", () => openDeleteChildModal(child));
+  card.querySelector('[data-role="child-notes"]').addEventListener("click", () => openChildNotesModal(child, ADMIN_STATE.user));
+  const createParentBtn = card.querySelector('[data-role="create-parent"]');
+  if (createParentBtn) createParentBtn.addEventListener("click", () => openParentAccountModal(child));
+  card.querySelector('[data-role="toggle-payments"]').addEventListener("click", () => {
+    childrenOpenId = isOpen ? null : child.id;
+    renderChildrenList();
+  });
+  const addPaymentBtn = card.querySelector('[data-role="add-payment"]');
+  if (addPaymentBtn) addPaymentBtn.addEventListener("click", () => openPaymentModal(child));
+  if (isOpen) loadChildAttendanceHistory(child.id, card.querySelector('[data-role="attendance-history"]'));
+  return card;
+}
+
+// Добавление (child = null) или редактирование ребёнка.
+// opts.groupId — предвыбранная группа; opts.onDone(child) / opts.onCancel() — куда вернуться после модалки.
+function openChildModal(child, opts) {
+  opts = opts || {};
+  const isNew = !child;
+  const c = child || { fio: "", dob: "", gender: "", phone: "", parentFio: "", email: "", groupId: opts.groupId || "", parentUserId: "" };
+  const genderOptions = CHILD_GENDERS.slice();
+  if (c.gender && !genderOptions.includes(c.gender)) genderOptions.push(c.gender); // старое значение из заявки не теряем
+
+  showModal(`
+    <h3 style="margin-top:0">${isNew ? "Новый ребёнок" : "Изменить данные ребёнка"}</h3>
+    <div id="child-error"></div>
+    <div class="field"><label for="ch-fio">ФИО ребёнка *</label><input type="text" id="ch-fio" maxlength="120" value="${escapeHtml(c.fio)}" /></div>
+    <div class="grid-2">
+      <div class="field"><label for="ch-dob">Дата рождения</label><input type="date" id="ch-dob" value="${escapeHtml(c.dob || "")}" max="${escapeHtml(adminTodayIso())}" /></div>
+      <div class="field">
+        <label for="ch-gender">Пол</label>
+        <select id="ch-gender">
+          <option value="" ${!c.gender ? "selected" : ""}>—</option>
+          ${genderOptions.map((gn) => `<option value="${escapeHtml(gn)}" ${gn === c.gender ? "selected" : ""}>${escapeHtml(gn)}</option>`).join("")}
+        </select>
       </div>
-    `;
-    list.appendChild(card);
+    </div>
+    <div class="field">
+      <label for="ch-group">Группа</label>
+      ${groupSelectHtml("ch-group", c.groupId)}
+    </div>
+    <div class="field"><label for="ch-parent-fio">ФИО родителя</label><input type="text" id="ch-parent-fio" maxlength="120" value="${escapeHtml(c.parentFio || "")}" /></div>
+    <div class="grid-2">
+      <div class="field"><label for="ch-phone">Телефон</label><input type="tel" id="ch-phone" maxlength="25" value="${escapeHtml(c.phone || "")}" placeholder="+7 900 000-00-00" /></div>
+      <div class="field"><label for="ch-email">Email</label><input type="email" id="ch-email" maxlength="200" value="${escapeHtml(c.email || "")}" /></div>
+    </div>
+    <div class="field">
+      <label for="ch-parent-user">Родительский аккаунт</label>
+      <select id="ch-parent-user">${parentAccountOptionsHtml(c.parentUserId)}</select>
+      <div class="side-note">Через аккаунт родитель видит расписание, оплату и посещаемость. Нет аккаунта — после сохранения нажмите «Создать аккаунт родителя» в карточке ребёнка.</div>
+    </div>
+    <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:18px">
+      <button class="btn btn-outline-dark btn-sm" id="ch-cancel">Отмена</button>
+      <button class="btn btn-red btn-sm" id="ch-save">${isNew ? "Добавить" : "Сохранить"}</button>
+    </div>
+  `, { maxWidth: "560px" });
 
-    card.querySelector('[data-role="toggle-payments"]').addEventListener("click", () => {
-      childrenOpenId = isOpen ? null : child.id;
-      renderChildrenTab(root);
-    });
-
-    const addPaymentBtn = card.querySelector('[data-role="add-payment"]');
-    if (addPaymentBtn) addPaymentBtn.addEventListener("click", () => openPaymentModal(child));
-
-    if (isOpen) {
-      loadChildAttendanceHistory(child.id, card.querySelector('[data-role="attendance-history"]'));
+  document.getElementById("ch-cancel").addEventListener("click", () => {
+    closeModal();
+    if (opts.onCancel) opts.onCancel();
+  });
+  document.getElementById("ch-save").addEventListener("click", async () => {
+    const errorBox = document.getElementById("child-error");
+    errorBox.innerHTML = "";
+    const payload = {
+      fio: document.getElementById("ch-fio").value.trim(),
+      dob: document.getElementById("ch-dob").value,
+      gender: document.getElementById("ch-gender").value,
+      groupId: document.getElementById("ch-group").value,
+      parentFio: document.getElementById("ch-parent-fio").value.trim(),
+      phone: document.getElementById("ch-phone").value.trim(),
+      email: document.getElementById("ch-email").value.trim(),
+      parentUserId: document.getElementById("ch-parent-user").value,
+    };
+    let problem = "";
+    if (!payload.fio) problem = "Укажите ФИО ребёнка.";
+    else if (payload.phone && !CHILD_PHONE_RE.test(payload.phone)) problem = "Телефон указан неверно — только цифры, пробелы, скобки, дефис и «+».";
+    else if (payload.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(payload.email)) problem = "Email указан неверно.";
+    if (problem) {
+      errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(problem)}</div>`;
+      return;
     }
+    const saveBtn = document.getElementById("ch-save");
+    saveBtn.disabled = true;
+    let saved;
+    try {
+      saved = isNew ? await api.post("/children", payload) : await api.patch(`/children/${encodeURIComponent(child.id)}`, payload);
+    } catch (err) {
+      errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(err.message)}</div>`;
+      saveBtn.disabled = false;
+      return;
+    }
+    closeModal();
+    try {
+      await loadAll();
+    } catch (e) { /* покажем то, что есть */ }
+    // новый ребёнок не должен «пропасть» из-за активных фильтров
+    if (isNew && ADMIN_STATE.currentTab === "children" && !filteredChildren().some((x) => x.id === saved.id)) {
+      childrenSearch = "";
+      childrenBranchFilter = "";
+      childrenGroupFilter = "";
+    }
+    renderTab();
+    if (opts.onDone) opts.onDone(saved);
+  });
+}
+
+function openMoveChildModal(child) {
+  showModal(`
+    <h3 style="margin-top:0">Перевести в группу</h3>
+    <p style="margin:0 0 14px;font-size:14px"><b>${escapeHtml(child.fio)}</b><br/><span class="side-note">Сейчас: ${escapeHtml(groupPlaceText(child.groupId))}</span></p>
+    <div id="move-error"></div>
+    <div class="field">
+      <label for="move-group">Новая группа</label>
+      ${groupSelectHtml("move-group", child.groupId)}
+      <div class="side-note">История оплат и посещаемости ребёнка сохранится.</div>
+    </div>
+    <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:18px">
+      <button class="btn btn-outline-dark btn-sm" id="move-cancel">Отмена</button>
+      <button class="btn btn-red btn-sm" id="move-save">Перевести</button>
+    </div>
+  `);
+  document.getElementById("move-cancel").addEventListener("click", closeModal);
+  document.getElementById("move-save").addEventListener("click", async () => {
+    const groupId = document.getElementById("move-group").value;
+    const errorBox = document.getElementById("move-error");
+    if (groupId === (child.groupId || "")) { closeModal(); return; }
+    const btn = document.getElementById("move-save");
+    btn.disabled = true;
+    try {
+      await api.patch(`/children/${encodeURIComponent(child.id)}`, { groupId });
+      closeModal();
+      await refreshAndRender();
+    } catch (err) {
+      errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(err.message)}</div>`;
+      btn.disabled = false;
+    }
+  });
+}
+
+function openDeleteChildModal(child, opts) {
+  opts = opts || {};
+  const paymentsCount = ADMIN_STATE.payments.filter((p) => p.childId === child.id).length;
+  showModal(`
+    <h3 style="margin-top:0">Удалить ребёнка?</h3>
+    <div id="del-child-error"></div>
+    <p style="font-size:14px;margin:0 0 12px"><b>${escapeHtml(child.fio)}</b> — ${escapeHtml(groupPlaceText(child.groupId))}</p>
+    <div class="alert alert-error">
+      Вместе с ребёнком безвозвратно удалятся все его оплаты${paymentsCount ? ` (записей: ${paymentsCount})` : ""} и отметки посещаемости.
+      Если ребёнок просто перешёл в другую группу — используйте «Перевести в группу».
+    </div>
+    <div class="side-note">Аккаунт родителя и заявка с сайта не удаляются.</div>
+    <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:18px">
+      <button class="btn btn-outline-dark btn-sm" id="del-child-cancel">Отмена</button>
+      <button class="btn btn-red btn-sm" id="del-child-confirm">Удалить</button>
+    </div>
+  `);
+  document.getElementById("del-child-cancel").addEventListener("click", closeModal);
+  document.getElementById("del-child-confirm").addEventListener("click", async () => {
+    const btn = document.getElementById("del-child-confirm");
+    btn.disabled = true;
+    try {
+      await api.del(`/children/${encodeURIComponent(child.id)}`);
+      if (childrenOpenId === child.id) childrenOpenId = null;
+      closeModal();
+      await refreshAndRender();
+    } catch (err) {
+      document.getElementById("del-child-error").innerHTML = `<div class="alert alert-error">${escapeHtml(err.message)}</div>`;
+      btn.disabled = false;
+    }
+  });
+}
+
+function normalizePhoneDigits(phone) {
+  const d = String(phone || "").replace(/\D/g, "");
+  return d.length >= 10 ? d.slice(-10) : d;
+}
+
+function openParentAccountModal(child) {
+  const childPhone = normalizePhoneDigits(child.phone);
+  const samePhoneParent = childPhone
+    ? ADMIN_STATE.users.find((u) => u.role === "parent" && u.phone && normalizePhoneDigits(u.phone) === childPhone)
+    : null;
+
+  showModal(`
+    <h3 style="margin-top:0">Аккаунт родителя</h3>
+    <p style="margin:0 0 14px;font-size:14px">Для ребёнка <b>${escapeHtml(child.fio)}</b>. ФИО и телефон родителя возьмутся из карточки ребёнка${child.parentFio ? ` (${escapeHtml(child.parentFio)})` : ""}.</p>
+    <div id="pa-error"></div>
+    ${
+      samePhoneParent
+        ? `<div class="alert alert-info">
+             У родителя с таким телефоном уже есть аккаунт <b>${escapeHtml(samePhoneParent.username)}</b>${samePhoneParent.fio ? ` (${escapeHtml(samePhoneParent.fio)})` : ""}.
+             Возможно, лучше привязать ребёнка к нему.
+             <div style="margin-top:10px"><button class="btn btn-outline-dark btn-sm" id="pa-link-existing">Привязать к ${escapeHtml(samePhoneParent.username)}</button></div>
+           </div>`
+        : ""
+    }
+    <div class="field">
+      <label for="pa-username">Логин родителя</label>
+      <input type="text" id="pa-username" maxlength="50" value="${escapeHtml(suggestUsername(child))}" autocomplete="off" />
+      <div class="side-note">${escapeHtml(USERNAME_HINT)}</div>
+    </div>
+    <div class="field">
+      <label for="pa-password">Пароль</label>
+      <input type="text" id="pa-password" maxlength="128" value="${escapeHtml(suggestPassword())}" autocomplete="off" />
+      <div class="side-note">Минимум 8 символов, не только цифры.</div>
+    </div>
+    <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:18px">
+      <button class="btn btn-outline-dark btn-sm" id="pa-cancel">Отмена</button>
+      <button class="btn btn-red btn-sm" id="pa-save">Создать аккаунт</button>
+    </div>
+  `);
+
+  document.getElementById("pa-cancel").addEventListener("click", closeModal);
+  const linkBtn = document.getElementById("pa-link-existing");
+  if (linkBtn) {
+    linkBtn.addEventListener("click", async () => {
+      linkBtn.disabled = true;
+      try {
+        await api.patch(`/children/${encodeURIComponent(child.id)}`, { parentUserId: samePhoneParent.id });
+        closeModal();
+        await refreshAndRender();
+      } catch (err) {
+        document.getElementById("pa-error").innerHTML = `<div class="alert alert-error">${escapeHtml(err.message)}</div>`;
+        linkBtn.disabled = false;
+      }
+    });
+  }
+  document.getElementById("pa-save").addEventListener("click", async () => {
+    const errorBox = document.getElementById("pa-error");
+    errorBox.innerHTML = "";
+    const username = document.getElementById("pa-username").value.trim();
+    const password = document.getElementById("pa-password").value;
+    if (!USERNAME_RE.test(username)) {
+      errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(USERNAME_HINT)}</div>`;
+      return;
+    }
+    const pwProblem = passwordProblem(password);
+    if (pwProblem) {
+      errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(pwProblem)}</div>`;
+      return;
+    }
+    const btn = document.getElementById("pa-save");
+    btn.disabled = true;
+    let result;
+    try {
+      result = await api.post(`/children/${encodeURIComponent(child.id)}/parent-account`, { username, password });
+    } catch (err) {
+      errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(err.message)}</div>`;
+      btn.disabled = false;
+      return;
+    }
+    showModal(`
+      <h3 style="margin-top:0">Аккаунт создан</h3>
+      <p>Передайте родителю данные для входа в личный кабинет — пароль показывается только сейчас:</p>
+      <div class="alert alert-success">
+        Логин: <b>${escapeHtml(result.username)}</b><br/>
+        Пароль: <b>${escapeHtml(result.password)}</b>
+      </div>
+      <button class="btn btn-red btn-sm" id="pa-done">Понятно</button>
+    `);
+    document.getElementById("pa-done").addEventListener("click", closeModal);
+    try { await refreshAndRender(); } catch (e) { /* данные обновятся при следующем действии */ }
+  });
+}
+
+/* ---------------- состав группы (вкладка «Филиалы и группы») ---------------- */
+
+function openGroupRosterModal(groupRef, messageHtml) {
+  const group = groupById(groupRef.id);
+  if (!group) {
+    showModal('<div class="alert alert-error">Группа не найдена — возможно, её удалили.</div><button class="btn btn-red btn-sm" id="roster-close">Закрыть</button>');
+    document.getElementById("roster-close").addEventListener("click", closeModal);
+    return;
+  }
+  const branch = branchById(group.branchId);
+  const roster = ADMIN_STATE.children.filter((c) => c.groupId === group.id);
+
+  showModal(`
+    <h3 style="margin:0 0 2px">Состав группы «${escapeHtml(group.name)}»</h3>
+    <div class="side-note" style="margin-bottom:14px">${escapeHtml(branch ? branch.name : "филиал не указан")} · детей: ${roster.length}</div>
+    <div id="roster-msg">${messageHtml || ""}</div>
+    ${
+      roster.length
+        ? `<div class="side-note" style="margin-bottom:4px">Чтобы перевести ребёнка, выберите другую группу в списке справа — изменение сохраняется сразу.</div>` +
+          roster
+            .map(
+              (c) => `
+          <div class="roster-row">
+            <div class="roster-who">
+              <b>${escapeHtml(c.fio)}</b>
+              <div class="side-note">${escapeHtml(c.parentFio || "родитель не указан")}${c.phone ? ` · <a href="${escapeHtml(telHref(c.phone))}">${escapeHtml(c.phone)}</a>` : ""}</div>
+            </div>
+            ${groupSelectHtml("", group.id, `data-move-child="${escapeHtml(c.id)}" aria-label="Группа для ${escapeHtml(c.fio)}"`)}
+          </div>`
+            )
+            .join("")
+        : '<div class="empty-state" style="padding:24px 10px">В группе пока нет детей.</div>'
+    }
+    <div style="display:flex;gap:10px;justify-content:space-between;flex-wrap:wrap;margin-top:18px">
+      <button class="btn btn-red btn-sm" id="roster-add">+ Добавить ребёнка в эту группу</button>
+      <button class="btn btn-outline-dark btn-sm" id="roster-close">Закрыть</button>
+    </div>
+  `, { maxWidth: "640px" });
+
+  const reopen = (msg) => openGroupRosterModal(group, msg);
+  document.getElementById("roster-close").addEventListener("click", closeModal);
+  document.getElementById("roster-add").addEventListener("click", () => {
+    openChildModal(null, {
+      groupId: group.id,
+      onDone: (saved) => reopen(`<div class="alert alert-success">${escapeHtml(saved.fio)} добавлен(а) в группу.</div>`),
+      onCancel: () => reopen(""),
+    });
+  });
+  document.querySelectorAll("[data-move-child]").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      const child = ADMIN_STATE.children.find((c) => c.id === sel.getAttribute("data-move-child"));
+      if (!child) return;
+      const groupId = sel.value;
+      document.querySelectorAll("[data-move-child]").forEach((s) => (s.disabled = true));
+      try {
+        await api.patch(`/children/${encodeURIComponent(child.id)}`, { groupId });
+        await refreshAndRender();
+        reopen(`<div class="alert alert-success">${escapeHtml(child.fio)}: ${escapeHtml(groupId ? "переведён(а) в группу " + groupPlaceText(groupId) : "убран(а) из группы")}.</div>`);
+      } catch (err) {
+        reopen(`<div class="alert alert-error">${escapeHtml(err.message)}</div>`);
+      }
+    });
   });
 }
 
@@ -890,8 +1729,6 @@ function openProgramModal(program) {
 
 /* ================================================================ Филиалы и группы */
 
-let orgOpenGroupId = null;
-
 function renderOrgTab(root) {
   const trainers = ADMIN_STATE.users.filter((u) => u.role === "trainer");
 
@@ -938,7 +1775,7 @@ function renderOrgTab(root) {
   }
   ADMIN_STATE.branches.forEach((b) => {
     const row = document.createElement("div");
-    row.className = "list-line";
+    row.className = "list-line org-line";
     row.innerHTML = `
       <span>${escapeHtml(b.name)}</span>
       <span style="display:flex;gap:6px;flex-shrink:0">
@@ -965,35 +1802,29 @@ function renderOrgTab(root) {
     const branch = branchById(g.branchId);
     const trainer = g.trainerId ? userById(g.trainerId) : null;
     const roster = ADMIN_STATE.children.filter((c) => c.groupId === g.id);
-    const isOpen = orgOpenGroupId === g.id;
 
     const wrap = document.createElement("div");
     wrap.style.borderBottom = "1px solid var(--line)";
     wrap.style.paddingBottom = "8px";
     wrap.style.marginBottom = "8px";
     wrap.innerHTML = `
-      <div class="list-line" style="border-bottom:none">
+      <div class="list-line org-line" style="border-bottom:none">
         <span>
           <b>${escapeHtml(g.name)}</b> — ${escapeHtml(branch ? branch.name : "—")}<br/>
-          <span class="side-note">Тренер: ${trainer ? escapeHtml(trainer.fio || trainer.username) : "не назначен"} · детей: ${roster.length}</span>
+          <span class="side-note">Тренер: ${trainer ? escapeHtml(trainer.fio || trainer.username) : "не назначен"} · <b>детей: ${roster.length}</b></span>
+          <div class="side-note">Занятия: ${slotsSummaryHtml(g.id)}</div>
         </span>
-        <span style="display:flex;gap:6px;flex-shrink:0">
+        <span style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
+          <button class="btn btn-outline-dark btn-sm" data-role="edit-slots">Занятия</button>
           <button class="btn btn-outline-dark btn-sm" data-role="edit-group">Изменить</button>
-          <button class="btn btn-outline-dark btn-sm" data-role="toggle-roster">${isOpen ? "Скрыть" : "Список детей"}</button>
+          <button class="btn btn-outline-dark btn-sm" data-role="roster">Состав (${roster.length})</button>
           <button class="btn btn-outline-dark btn-sm" data-role="del-group">Удалить</button>
         </span>
       </div>
-      ${isOpen ? `<div style="padding-left:8px">${
-        roster.length === 0
-          ? '<div class="side-note">Список пуст.</div>'
-          : roster.map((c) => `<div class="list-line"><span>${escapeHtml(c.fio)}</span></div>`).join("")
-      }</div>` : ""}
     `;
     wrap.querySelector("[data-role=edit-group]").addEventListener("click", () => openEditGroupModal(g));
-    wrap.querySelector("[data-role=toggle-roster]").addEventListener("click", () => {
-      orgOpenGroupId = isOpen ? null : g.id;
-      renderOrgTab(root);
-    });
+    wrap.querySelector("[data-role=edit-slots]").addEventListener("click", () => openSlotsModal(g));
+    wrap.querySelector("[data-role=roster]").addEventListener("click", () => openGroupRosterModal(g));
     wrap.querySelector("[data-role=del-group]").addEventListener("click", async () => {
       if (!confirm(`Удалить группу «${g.name}»?`)) return;
       try {
@@ -1003,6 +1834,8 @@ function renderOrgTab(root) {
     });
     groupsList.appendChild(wrap);
   });
+
+  loadMissingSlots();
 
   document.getElementById("add-branch-btn").addEventListener("click", async () => {
     const title = document.getElementById("new-branch-title").value.trim();
@@ -1069,6 +1902,177 @@ function openEditGroupModal(group) {
       errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(err.message)}</div>`;
     }
   });
+}
+
+/* ---------------- регулярные занятия группы (слоты) ---------------- */
+
+function slotText(slot) {
+  let text = `${WEEKDAYS_SHORT[slot.weekday - 1] || "?"} ${slot.start}–${slot.end}`;
+  if (slot.place) text += `, ${slot.place}`;
+  if (slot.validFrom && slot.validTo) text += ` (с ${shortRuDate(slot.validFrom)} по ${shortRuDate(slot.validTo)})`;
+  else if (slot.validFrom) text += ` (с ${shortRuDate(slot.validFrom)})`;
+  else if (slot.validTo) text += ` (по ${shortRuDate(slot.validTo)})`;
+  return text;
+}
+
+function slotsSummaryHtml(groupId) {
+  const slots = ADMIN_STATE.slotsByGroup[groupId];
+  if (!slots) return "загружаем…";
+  if (slots.length === 0) return "не заданы";
+  return slots.map((s) => escapeHtml(slotText(s))).join(" · ");
+}
+
+async function reloadGroupSlots(groupId) {
+  ADMIN_STATE.slotsByGroup[groupId] = await api.get(`/groups/${encodeURIComponent(groupId)}/slots`);
+}
+
+let slotsLoading = false;
+async function loadMissingSlots() {
+  if (slotsLoading) return;
+  const missing = ADMIN_STATE.groups.filter((g) => !ADMIN_STATE.slotsByGroup[g.id]);
+  if (missing.length === 0) return;
+  slotsLoading = true;
+  try {
+    await Promise.all(missing.map((g) => reloadGroupSlots(g.id).catch(() => { ADMIN_STATE.slotsByGroup[g.id] = []; })));
+  } finally {
+    slotsLoading = false;
+  }
+  if (ADMIN_STATE.currentTab === "org") renderOrgTab(document.getElementById("tab-content"));
+}
+
+function openSlotsModal(group) {
+  const branch = branchById(group.branchId);
+  let editing = null; // слот, который сейчас редактируется (null — добавление нового)
+  let messageHtml = "";
+
+  function rerenderOrg() {
+    if (ADMIN_STATE.currentTab === "org") renderOrgTab(document.getElementById("tab-content"));
+  }
+
+  async function renderBody() {
+    if (!ADMIN_STATE.slotsByGroup[group.id]) {
+      showModal('<div class="empty-state">Загружаем расписание группы…</div>', { maxWidth: "620px" });
+      try {
+        await reloadGroupSlots(group.id);
+      } catch (e) {
+        showModal(`<div class="alert alert-error">${escapeHtml(e.message)}</div><button class="btn btn-red btn-sm" id="slots-close">Закрыть</button>`);
+        document.getElementById("slots-close").addEventListener("click", closeModal);
+        return;
+      }
+    }
+    const slots = ADMIN_STATE.slotsByGroup[group.id];
+    const f = editing || { weekday: 2, start: "18:00", end: "19:00", place: "", validFrom: "", validTo: "" };
+
+    showModal(`
+      <h3 style="margin-top:0;margin-bottom:2px">Занятия группы «${escapeHtml(group.name)}»</h3>
+      <div class="side-note" style="margin-bottom:14px">${escapeHtml(branch ? branch.name : "")} · регулярное расписание по дням недели</div>
+      <div id="slots-error">${messageHtml}</div>
+      ${
+        slots.length
+          ? slots
+              .map(
+                (s) => `
+          <div class="list-line">
+            <span>${escapeHtml(slotText(s))}</span>
+            <span style="display:flex;gap:6px;flex-shrink:0">
+              <button class="btn btn-outline-dark btn-sm" data-slot-edit="${escapeHtml(s.id)}">Изменить</button>
+              <button class="btn btn-outline-dark btn-sm" data-slot-del="${escapeHtml(s.id)}">Удалить</button>
+            </span>
+          </div>`
+              )
+              .join("")
+          : '<div class="side-note">Регулярных занятий пока нет — добавьте первое ниже.</div>'
+      }
+      <h4 style="font-size:14px;margin:20px 0 10px">${editing ? "Изменить занятие" : "Добавить занятие"}</h4>
+      <div class="grid-2">
+        <div class="field">
+          <label>День недели</label>
+          <select id="slot-weekday">
+            ${WEEKDAYS_FULL.map((name, i) => `<option value="${i + 1}" ${Number(f.weekday) === i + 1 ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field"><label>Место (необязательно)</label><input type="text" id="slot-place" maxlength="200" value="${escapeHtml(f.place || "")}" placeholder="по умолчанию — адрес филиала" /></div>
+        <div class="field"><label>Начало</label><input type="time" id="slot-start" value="${escapeHtml(f.start)}" /></div>
+        <div class="field"><label>Конец</label><input type="time" id="slot-end" value="${escapeHtml(f.end)}" /></div>
+        <div class="field"><label>Действует с (необязательно)</label><input type="date" id="slot-from" value="${escapeHtml(f.validFrom || "")}" /></div>
+        <div class="field"><label>Действует по (необязательно)</label><input type="date" id="slot-to" value="${escapeHtml(f.validTo || "")}" /></div>
+      </div>
+      <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:8px">
+        <button class="btn btn-outline-dark btn-sm" id="slots-close">Закрыть</button>
+        ${editing ? '<button class="btn btn-outline-dark btn-sm" id="slot-cancel-edit">Не менять</button>' : ""}
+        <button class="btn btn-red btn-sm" id="slot-save">${editing ? "Сохранить" : "Добавить"}</button>
+      </div>
+    `, { maxWidth: "620px" });
+
+    document.getElementById("slots-close").addEventListener("click", closeModal);
+    const cancelEdit = document.getElementById("slot-cancel-edit");
+    if (cancelEdit) cancelEdit.addEventListener("click", () => { editing = null; messageHtml = ""; renderBody(); });
+
+    document.querySelectorAll("[data-slot-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        editing = slots.find((s) => s.id === btn.getAttribute("data-slot-edit")) || null;
+        messageHtml = "";
+        renderBody();
+      });
+    });
+    document.querySelectorAll("[data-slot-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const slot = slots.find((s) => s.id === btn.getAttribute("data-slot-del"));
+        if (!slot || !confirm(`Удалить занятие «${slotText(slot)}»? Отмены и переносы этого занятия тоже пропадут.`)) return;
+        try {
+          await api.del(`/slots/${encodeURIComponent(slot.id)}`);
+          if (editing && editing.id === slot.id) editing = null;
+          messageHtml = '<div class="alert alert-success">Занятие удалено.</div>';
+          await reloadGroupSlots(group.id);
+        } catch (e) {
+          messageHtml = `<div class="alert alert-error">${escapeHtml(e.message)}</div>`;
+        }
+        renderBody();
+        rerenderOrg();
+      });
+    });
+
+    document.getElementById("slot-save").addEventListener("click", async () => {
+      const body = {
+        weekday: parseInt(document.getElementById("slot-weekday").value, 10),
+        start: document.getElementById("slot-start").value,
+        end: document.getElementById("slot-end").value,
+        place: document.getElementById("slot-place").value.trim(),
+        validFrom: document.getElementById("slot-from").value,
+        validTo: document.getElementById("slot-to").value,
+      };
+      const errorBox = document.getElementById("slots-error");
+      if (!body.start || !body.end) {
+        errorBox.innerHTML = '<div class="alert alert-error">Укажите время начала и окончания.</div>';
+        return;
+      }
+      if (body.end <= body.start) {
+        errorBox.innerHTML = '<div class="alert alert-error">Время окончания должно быть позже начала.</div>';
+        return;
+      }
+      if (body.validFrom && body.validTo && body.validTo < body.validFrom) {
+        errorBox.innerHTML = '<div class="alert alert-error">Дата «по» раньше даты «с».</div>';
+        return;
+      }
+      const saveBtn = document.getElementById("slot-save");
+      saveBtn.disabled = true;
+      try {
+        if (editing) await api.patch(`/slots/${encodeURIComponent(editing.id)}`, body);
+        else await api.post(`/groups/${encodeURIComponent(group.id)}/slots`, body);
+        editing = null;
+        messageHtml = '<div class="alert alert-success">Сохранено.</div>';
+        await reloadGroupSlots(group.id);
+      } catch (e) {
+        errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(e.message)}</div>`;
+        saveBtn.disabled = false;
+        return;
+      }
+      renderBody();
+      rerenderOrg();
+    });
+  }
+
+  renderBody();
 }
 
 /* ---------------- редактор расписания филиала ---------------- */
@@ -1223,6 +2227,221 @@ function openBranchScheduleModal(branch) {
   renderBody();
 }
 
+/* ================================================================ Расписание (неделя) */
+
+let scheduleWeekStart = null; // понедельник показываемой недели
+let scheduleBranchFilter = "";
+let scheduleGroupFilter = "";
+let scheduleCache = { from: null, items: null, error: null };
+
+function adminLessonCtx() {
+  return {
+    role: "admin",
+    onChanged: async () => {
+      scheduleCache = { from: null, items: null, error: null };
+      if (ADMIN_STATE.currentTab === "schedule") renderScheduleTab(document.getElementById("tab-content"));
+    },
+    onAttendance: (o) => {
+      const group = groupById(o.groupId);
+      attendanceSelectedBranch = group ? group.branchId : o.branchId;
+      attendanceSelectedGroup = o.groupId;
+      adminAttendanceDate = o.date;
+      switchTab("attendance");
+    },
+  };
+}
+
+function renderScheduleTab(root) {
+  if (!scheduleWeekStart) scheduleWeekStart = mondayOfIso(schedTodayIso());
+  const from = scheduleWeekStart;
+  const to = addDaysIso(from, 6);
+  const isCurrentWeek = from === mondayOfIso(schedTodayIso());
+  const groupsForFilter = ADMIN_STATE.groups.filter((g) => !scheduleBranchFilter || g.branchId === scheduleBranchFilter);
+  if (scheduleGroupFilter && !groupsForFilter.some((g) => g.id === scheduleGroupFilter)) scheduleGroupFilter = "";
+
+  root.innerHTML = `
+    <div class="toolbar">
+      <div class="week-nav">
+        <button class="btn btn-outline-dark btn-sm" id="sch-prev" aria-label="Предыдущая неделя">←</button>
+        <span class="range">${escapeHtml(rangeLabel(from, to))}</span>
+        <button class="btn btn-outline-dark btn-sm" id="sch-next" aria-label="Следующая неделя">→</button>
+      </div>
+      ${isCurrentWeek ? "" : '<button class="chip" id="sch-this-week">Текущая неделя</button>'}
+      <button class="btn btn-red btn-sm" id="sch-add-extra" style="margin-left:auto">+ Добавить занятие</button>
+    </div>
+    <div class="toolbar">
+      <select id="sch-branch" style="max-width:340px">
+        <option value="">Все филиалы</option>
+        ${ADMIN_STATE.branches.map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === scheduleBranchFilter ? "selected" : ""}>${escapeHtml(b.name)}</option>`).join("")}
+      </select>
+      <select id="sch-group" style="max-width:260px">
+        <option value="">Все группы</option>
+        ${groupsForFilter.map((g) => `<option value="${escapeHtml(g.id)}" ${g.id === scheduleGroupFilter ? "selected" : ""}>${escapeHtml(g.name)}</option>`).join("")}
+      </select>
+    </div>
+    <div class="side-note" style="margin:-6px 0 14px">Регулярные занятия групп настраиваются во вкладке «Филиалы и группы» → «Занятия».</div>
+    <div id="admin-schedule-box"><div class="empty-state">Загружаем расписание…</div></div>
+  `;
+
+  const shiftWeek = (days) => {
+    scheduleWeekStart = addDaysIso(from, days);
+    renderScheduleTab(root);
+  };
+  document.getElementById("sch-prev").addEventListener("click", () => shiftWeek(-7));
+  document.getElementById("sch-next").addEventListener("click", () => shiftWeek(7));
+  const thisWeekBtn = document.getElementById("sch-this-week");
+  if (thisWeekBtn) {
+    thisWeekBtn.addEventListener("click", () => {
+      scheduleWeekStart = mondayOfIso(schedTodayIso());
+      renderScheduleTab(root);
+    });
+  }
+  document.getElementById("sch-branch").addEventListener("change", (e) => {
+    scheduleBranchFilter = e.target.value;
+    scheduleGroupFilter = "";
+    renderScheduleTab(root);
+  });
+  document.getElementById("sch-group").addEventListener("change", (e) => {
+    scheduleGroupFilter = e.target.value;
+    renderScheduleList();
+  });
+  document.getElementById("sch-add-extra").addEventListener("click", () => {
+    const groups = groupsForFilter.map((g) => {
+      const b = branchById(g.branchId);
+      return { id: g.id, name: g.name, hint: b ? b.name : "" };
+    });
+    openExtraLessonModal(groups, adminLessonCtx(), scheduleGroupFilter);
+  });
+
+  if (scheduleCache.from === from && scheduleCache.items) {
+    renderScheduleList();
+    return;
+  }
+  fetchSchedule(from, to)
+    .then((items) => {
+      scheduleCache = { from, items, error: null };
+    })
+    .catch((e) => {
+      scheduleCache = { from, items: null, error: e.message };
+    })
+    .then(() => {
+      if (ADMIN_STATE.currentTab === "schedule" && scheduleWeekStart === from) renderScheduleList();
+    });
+}
+
+function renderScheduleList() {
+  const box = document.getElementById("admin-schedule-box");
+  if (!box) return;
+  if (scheduleCache.error) {
+    box.innerHTML = `<div class="alert alert-error">Не удалось загрузить расписание: ${escapeHtml(scheduleCache.error)}</div>`;
+    return;
+  }
+  if (!scheduleCache.items) return;
+  const from = scheduleCache.from;
+  const items = scheduleCache.items.filter(
+    (o) => (!scheduleBranchFilter || o.branchId === scheduleBranchFilter) && (!scheduleGroupFilter || o.groupId === scheduleGroupFilter)
+  );
+  const allDates = [0, 1, 2, 3, 4, 5, 6].map((i) => addDaysIso(from, i));
+  const registry = [];
+  const counts = {
+    total: items.length,
+    cancelled: items.filter((o) => o.status === "cancelled").length,
+  };
+  box.innerHTML = `
+    <div class="side-note" style="margin:0 0 12px">Занятий на неделе: ${counts.total}${counts.cancelled ? ` · отменено: ${counts.cancelled}` : ""}</div>
+    ${lessonDaysHtml(items, registry, { role: "admin", showTrainer: true, showBranch: !scheduleBranchFilter, allDates })}
+  `;
+  wireLessonCards(box, registry, adminLessonCtx());
+}
+
+/* ================================================================ Журнал действий */
+
+const AUDIT_ACTION_LABEL = {
+  login: "Вход",
+  login_failed: "Неудачный вход",
+  logout: "Выход",
+  logout_all: "Выход на всех устройствах",
+  change_password: "Смена пароля",
+  reset_password: "Сброс пароля",
+  create: "Создание",
+  update: "Изменение",
+  delete: "Удаление",
+  accept: "Зачисление",
+  cancelled: "Отмена занятия",
+  moved: "Перенос занятия",
+  extra: "Доп. занятие",
+  create_parent: "Аккаунт родителя",
+};
+const AUDIT_ENTITY_LABEL = {
+  user: "Пользователь",
+  application: "Заявка",
+  child: "Ребёнок",
+  group: "Группа",
+  branch: "Филиал",
+  payment: "Оплата",
+  program: "Программа",
+  attendance: "Посещаемость",
+  slot: "Занятие (слот)",
+  schedule: "Расписание",
+};
+
+function auditDetailsText(details) {
+  if (details == null || details === "") return "";
+  let text = typeof details === "string" ? details : JSON.stringify(details);
+  if (text === "{}") return "";
+  if (text.length > 160) text = text.slice(0, 157) + "…";
+  return text;
+}
+
+async function renderAuditTab(root) {
+  root.innerHTML = `
+    <div class="toolbar">
+      <span class="side-note">Последние 200 действий в системе: входы, изменения данных, расписание.</span>
+      <button class="btn btn-outline-dark btn-sm" id="audit-refresh" style="margin-left:auto">Обновить</button>
+    </div>
+    <div id="audit-box"><div class="empty-state">Загружаем журнал…</div></div>
+  `;
+  document.getElementById("audit-refresh").addEventListener("click", () => renderAuditTab(root));
+
+  let rows = [];
+  try {
+    rows = await api.get("/audit?limit=200");
+  } catch (e) {
+    if (ADMIN_STATE.currentTab !== "audit") return;
+    document.getElementById("audit-box").innerHTML = `<div class="alert alert-error">Не удалось загрузить журнал: ${escapeHtml(e.message)}</div>`;
+    return;
+  }
+  if (ADMIN_STATE.currentTab !== "audit") return;
+  const box = document.getElementById("audit-box");
+  if (!box) return;
+  if (!rows.length) {
+    box.innerHTML = '<div class="empty-state">Журнал пока пуст.</div>';
+    return;
+  }
+  box.innerHTML = `
+    <div class="table-scroll">
+      <table class="simple-table">
+        <thead><tr><th>Время</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>IP</th></tr></thead>
+        <tbody>
+          ${rows
+            .map((r) => {
+              const details = auditDetailsText(r.details);
+              return `
+            <tr>
+              <td style="white-space:nowrap">${escapeHtml(formatDate(r.at))}</td>
+              <td>${escapeHtml(r.username || "—")}</td>
+              <td>${escapeHtml(AUDIT_ACTION_LABEL[r.action] || r.action || "—")}${details ? `<div class="side-note" style="word-break:break-word">${escapeHtml(details)}</div>` : ""}</td>
+              <td>${escapeHtml(AUDIT_ENTITY_LABEL[r.entity] || r.entity || "—")}</td>
+              <td>${escapeHtml(r.ip || "—")}</td>
+            </tr>`;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
 const ROLE_LABEL_ADMIN = { admin: "Администратор", trainer: "Тренер", parent: "Родитель" };
 
 function renderStaffTab(root) {
@@ -1242,8 +2461,8 @@ function renderStaffTab(root) {
       </div>
       <div class="panel">
         <h3 style="font-size:16px;margin-top:0">Добавить аккаунт</h3>
-        <div class="field"><label>Логин</label><input type="text" id="new-user-username" /></div>
-        <div class="field"><label>Пароль</label><input type="text" id="new-user-password" value="${suggestPassword()}" /></div>
+        <div class="field"><label>Логин</label><input type="text" id="new-user-username" maxlength="50" /><div class="side-note">${escapeHtml(USERNAME_HINT)}</div></div>
+        <div class="field"><label>Пароль</label><input type="text" id="new-user-password" value="${escapeHtml(suggestPassword())}" maxlength="128" /><div class="side-note">Минимум 8 символов, не только цифры.</div></div>
         <div class="field"><label>ФИО</label><input type="text" id="new-user-fio" /></div>
         <div class="field"><label>Телефон</label><input type="text" id="new-user-phone" placeholder="важно для родителя — используется для автосвязи с заявками" /></div>
         <div class="field">
@@ -1306,6 +2525,9 @@ function renderStaffTab(root) {
     const phone = document.getElementById("new-user-phone").value.trim();
     const role = document.getElementById("new-user-role").value;
     if (!username || !password) { alert("Укажите логин и пароль"); return; }
+    if (!USERNAME_RE.test(username)) { alert(USERNAME_HINT); return; }
+    const pwProblem = passwordProblem(password);
+    if (pwProblem) { alert(pwProblem); return; }
     try {
       await api.post("/users", { username, password, fio, phone, role });
       await refreshAndRender();
@@ -1319,7 +2541,7 @@ function openResetPasswordModal(u) {
   showModal(`
     <h3 style="margin-top:0">Новый пароль для «${escapeHtml(u.username)}»</h3>
     <div id="reset-pw-error"></div>
-    <div class="field"><label>Новый пароль</label><input type="text" id="reset-pw-value" value="${suggestPassword()}" /></div>
+    <div class="field"><label>Новый пароль</label><input type="text" id="reset-pw-value" value="${escapeHtml(suggestPassword())}" maxlength="128" /><div class="side-note">Минимум 8 символов, не только цифры. Пользователь будет разлогинен на всех устройствах.</div></div>
     <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:18px">
       <button class="btn btn-outline-dark btn-sm" id="reset-pw-cancel">Отмена</button>
       <button class="btn btn-red btn-sm" id="reset-pw-save">Сохранить</button>
@@ -1329,8 +2551,9 @@ function openResetPasswordModal(u) {
   document.getElementById("reset-pw-save").addEventListener("click", async () => {
     const errorBox = document.getElementById("reset-pw-error");
     const password = document.getElementById("reset-pw-value").value;
-    if (!password || password.length < 4) {
-      errorBox.innerHTML = '<div class="alert alert-error">Пароль слишком короткий (минимум 4 символа).</div>';
+    const pwProblem = passwordProblem(password);
+    if (pwProblem) {
+      errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(pwProblem)}</div>`;
       return;
     }
     try {

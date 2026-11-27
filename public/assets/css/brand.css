@@ -1,4 +1,6 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+/* Основной шрифт — системный (Inter, если он установлен у посетителя).
+   Шрифты с Google Fonts не подключаем: это лишний запрос к стороннему
+   серверу с IP посетителя, и его всё равно блокирует Content-Security-Policy. */
 
 @font-face {
   font-family: 'CC Ultimatum';
@@ -33,7 +35,7 @@ html, body {
   padding: 0;
   background: var(--paper);
   color: var(--ink);
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
@@ -93,7 +95,7 @@ a { color: inherit; }
 .field { margin-bottom: 16px; }
 .field label { display: block; font-size: 12.5px; font-weight: 600; margin-bottom: 6px; color: var(--ink); }
 input[type=text], input[type=tel], input[type=email], input[type=password],
-input[type=date], input[type=number], select, textarea {
+input[type=date], input[type=time], input[type=month], input[type=number], select, textarea {
   width: 100%;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -193,3 +195,110 @@ table.simple-table tr:last-child td { border-bottom: none; }
   display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 100;
 }
 .modal-box { background: #fff; max-width: 480px; width: 100%; padding: 26px; max-height: 88vh; overflow-y: auto; }
+
+/* ---------- расписание (тренер / администратор / родитель) ---------- */
+.lesson-day { margin-bottom: 18px; }
+.lesson-day-head {
+  font-size: 12.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .3px;
+  color: var(--ink); padding: 6px 0; border-bottom: 2px solid var(--ink); margin-bottom: 8px;
+}
+.lesson-day-head.today { color: var(--red); border-bottom-color: var(--red); }
+.lesson-card {
+  display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: flex-start;
+  border: 1px solid var(--line); background: #fff; padding: 12px 14px; margin-bottom: 8px;
+}
+.lesson-time { font-family: 'CC Ultimatum', 'Inter', sans-serif; font-weight: 700; font-size: 16px; min-width: 112px; padding-top: 1px; }
+.lesson-main { flex: 1; min-width: 180px; }
+.lesson-title { font-weight: 700; font-size: 14.5px; }
+.lesson-badges { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.lesson-badges:empty { display: none; }
+.lesson-actions { display: flex; gap: 6px; flex-wrap: wrap; width: 100%; padding-top: 6px; }
+.lesson-card.is-cancelled { background: #FAFAF8; }
+.lesson-card.is-cancelled .lesson-time,
+.lesson-card.is-cancelled .lesson-title { text-decoration: line-through; color: var(--muted); }
+.lesson-card.is-next { border-color: var(--red); box-shadow: inset 4px 0 0 var(--red); }
+.week-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.week-nav .range { font-weight: 700; font-size: 14px; min-width: 170px; text-align: center; }
+.table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+@media (max-width: 480px) {
+  .lesson-time { min-width: 0; width: 100%; }
+  .modal-box { padding: 20px 16px; }
+}
+
+/* ---------- дети и состав групп (админка) ---------- */
+.badge-nogroup { background: var(--warn-bg); color: var(--warn-text); }
+.children-toolbar input[type=text] { flex: 2 1 220px; width: auto; min-width: 0; }
+.children-toolbar select { flex: 1 1 180px; width: auto; min-width: 0; max-width: 320px; }
+.children-count { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.children-toolbar .btn { margin-left: auto; }
+.foot-value { padding-top: 8px; font-size: 13.5px; flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.child-actions { gap: 8px; }
+.roster-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+.roster-who { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.roster-row select { flex: 1 1 200px; width: auto; min-width: 0; }
+@media (max-width: 600px) {
+  .children-toolbar input[type=text], .children-toolbar select, .children-toolbar .btn { flex: 1 1 100%; max-width: none; margin-left: 0; }
+  .child-actions .btn { flex: 1 1 calc(50% - 8px); }
+  .child-card .foot-row .label { min-width: 0; width: 100%; padding-top: 0; }
+  .foot-value { padding-top: 0; }
+}
+
+/* ---------- уведомления, заметки, объявления, отсутствия (common.js) ---------- */
+.app-header .actions { flex-wrap: wrap; justify-content: flex-end; }
+.notif-list { margin-bottom: 10px; }
+.notif-item { padding: 10px 0 10px 10px; border-bottom: 1px solid var(--line); border-left: 3px solid transparent; }
+.notif-item.is-new { border-left-color: var(--red); background: #FFFAF9; }
+.notif-meta, .announcement-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+.notif-title { font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+.notif-body { font-size: 13.5px; color: var(--muted); overflow-wrap: anywhere; white-space: pre-line; }
+.note-item { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.note-meta { font-size: 12px; color: var(--muted); }
+.note-text { font-size: 14px; white-space: pre-line; overflow-wrap: anywhere; }
+.announcement { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.announcement:last-child { border-bottom: none; }
+.announcement-title { font-weight: 700; font-size: 15px; overflow-wrap: anywhere; }
+.announcement-body { font-size: 14px; white-space: pre-line; overflow-wrap: anywhere; margin-top: 2px; }
+.absence-note { font-size: 12.5px; color: var(--warn-text); background: var(--warn-bg); padding: 5px 8px; margin-top: 6px; overflow-wrap: anywhere; }
+.absence-mark { display: inline-block; font-size: 11.5px; font-weight: 700; color: var(--warn-text); background: var(--warn-bg); padding: 2px 6px; margin-top: 3px; }
+.lesson-kids { margin-top: 6px; }
+.lesson-kid { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 6px 0; border-top: 1px dashed var(--line); font-size: 13.5px; }
+.lesson-kid-name { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.lesson-kid-name .badge { margin-top: 3px; }
+.child-name-link { background: none; border: none; padding: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.pay-banner { background: var(--info-bg); color: var(--info-text); border-color: #bcd3ea; }
+.btn-big { width: 100%; padding: 15px 22px; font-size: 15px; margin-bottom: 14px; }
+
+/* ---------- сводка (админка) ---------- */
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; margin-bottom: 22px; }
+.stat-tile { border: 1px solid var(--line); background: #fff; padding: 14px; text-align: left; font-family: inherit; color: var(--ink); }
+button.stat-tile { cursor: pointer; }
+button.stat-tile:hover { border-color: var(--ink); }
+.stat-tile .num { font-family: 'CC Ultimatum', 'Inter', sans-serif; font-size: 28px; line-height: 1.1; }
+.stat-tile .lbl { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+.stat-tile.warn { border-color: #e8cf86; background: #FFFBEF; }
+.bar-row { padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+.bar-row:last-child { border-bottom: none; }
+.bar-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+.bar-track { height: 10px; background: var(--chalk); }
+.bar-fill { height: 100%; background: var(--red); }
+.export-row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.export-row:last-child { border-bottom: none; }
+.export-row .field { margin: 0; flex: 1 1 140px; min-width: 0; }
+.export-row .export-title { flex: 1 1 100%; font-weight: 600; font-size: 13.5px; }
+.summary-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; margin-bottom: 20px; }
+.summary-cols > .panel { min-width: 0; }
+@media (max-width: 860px) { .summary-cols { grid-template-columns: 1fr; } }
+@media (max-width: 480px) { .panel { padding: 16px; } .stat-grid { grid-template-columns: 1fr 1fr; } }
+
+/* Филиалы и группы на телефоне: название сверху, кнопки — строкой под ним. */
+@media (max-width: 600px) {
+  .org-line { flex-direction: column; align-items: stretch; }
+  .org-line > span:last-child { justify-content: flex-start !important; flex-wrap: wrap; }
+}
+
+/* Вкладки кабинета на телефоне — одной строкой с прокруткой пальцем, а не в 4 ряда. */
+@media (max-width: 600px) {
+  .app-tabs { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; margin: 16px 0 18px; }
+  .app-tabs::-webkit-scrollbar { display: none; }
+  .app-tab { flex-shrink: 0; white-space: nowrap; }
+}

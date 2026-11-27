@@ -134,8 +134,9 @@ document.getElementById("apply-form").addEventListener("submit", async (e) => {
       <div class="alert alert-success">
         Заявка № ${result.num} отправлена! Мы свяжемся с вами в ближайшее время.
       </div>
-      <button class="btn btn-outline-dark btn-sm" onclick="location.reload()">Отправить ещё одну</button>
+      <button class="btn btn-outline-dark btn-sm" id="apply-again-btn">Отправить ещё одну</button>
     `;
+    document.getElementById("apply-again-btn").addEventListener("click", () => location.reload());
   } catch (err) {
     errorBox.innerHTML = `<div class="alert alert-error">${escapeHtml(err.message)}</div>`;
     submitBtn.disabled = false;

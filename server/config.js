@@ -8,7 +8,7 @@ function loadEnvFile() {
   const envPath = path.join(__dirname, "..", ".env");
   if (!fs.existsSync(envPath)) return;
   const content = fs.readFileSync(envPath, "utf-8");
-  content.split("\n").forEach((line) => {
+  content.split(/\r?\n/).forEach((line) => {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) return;
     const idx = trimmed.indexOf("=");
@@ -28,19 +28,46 @@ function loadEnvFile() {
 loadEnvFile();
 
 const nodeEnv = process.env.NODE_ENV || "development";
+const isProd = nodeEnv === "production";
 
-module.exports = {
+const config = {
   port: parseInt(process.env.PORT || "3000", 10),
-  sessionSecret:
-    process.env.SESSION_SECRET ||
-    "insecure-dev-secret-change-me-in-.env-file",
-  cookieName: "osnova_session",
+  // Строка подключения к PostgreSQL, например:
+  // postgres://osnova:пароль@localhost:5432/osnova
+  databaseUrl: process.env.DATABASE_URL || "",
+  // true — подключаться к БД по TLS (нужно, если БД на другом сервере).
+  databaseSsl: process.env.DATABASE_SSL === "true",
+  cookieName: isProd ? "__Host-osnova_session" : "osnova_session",
   nodeEnv,
-  isProd: nodeEnv === "production",
+  isProd,
+  // Публичный адрес сайта (https://osnova-academy.ru). Используется для
+  // проверки заголовка Origin у запросов, меняющих данные (защита от CSRF).
+  publicOrigin: (process.env.PUBLIC_ORIGIN || "").replace(/\/+$/, ""),
   // ВАЖНО: включайте только если сайт реально стоит за настроенным
   // реверс-прокси (Nginx и т.п.), который сам подставляет этот заголовок
   // и не даёт посетителю задать его произвольно. Иначе любой человек
   // сможет подделать этот заголовок и обойти защиту от подбора пароля
   // и спама — см. README, раздел «О безопасности».
   trustProxy: process.env.TRUST_PROXY === "true",
+  // Срок жизни сессий: веб — 7 дней, мобильное приложение — 60 дней.
+  // Сессия, которой не пользовались дольше idle-срока, тоже истекает.
+  webSessionDays: 7,
+  mobileSessionDays: 60,
+  sessionIdleDays: 14,
+  // Минимальная версия мобильного приложения (versionCode). Если старая
+  // версия окажется уязвимой — поднимите число, и приложение попросит
+  // обновиться из RuStore.
+  minAppVersion: parseInt(process.env.MIN_APP_VERSION || "1", 10),
 };
+
+if (!config.databaseUrl) {
+  console.error("Не задан DATABASE_URL в файле .env — см. .env.example");
+  process.exit(1);
+}
+
+if (isProd && !config.publicOrigin) {
+  console.error("В production обязательно задайте PUBLIC_ORIGIN (например https://osnova-academy.ru)");
+  process.exit(1);
+}
+
+module.exports = config;

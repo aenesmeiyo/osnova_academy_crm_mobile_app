@@ -4,7 +4,8 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Личный кабинет родителя — ОСНОВА</title>
-<link rel="icon" href="/assets/img/logo.webp" />
+<link rel="icon" type="image/png" href="/assets/img/favicon.png" />
+<link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png" />
 <link rel="stylesheet" href="/assets/css/brand.css" />
 <style>
   .child-card { border: 1px solid var(--line); margin-bottom: 22px; }
@@ -20,13 +21,14 @@
 <header class="app-header">
   <div class="wrap">
     <a class="brand" href="/parent.html">
-      <img src="/assets/img/logo.webp" alt="ОСНОВА" />
+      <img src="/assets/img/logo.png" alt="ОСНОВА" />
       <span class="display">Основа · Родителям</span>
     </a>
     <div class="actions">
       <span class="who" id="who"></span>
-      <button class="btn btn-outline-light btn-sm" onclick="openChangePasswordModal()">Сменить пароль</button>
-      <button class="btn btn-outline-light btn-sm" onclick="logout()">Выйти</button>
+      <button class="btn btn-outline-light btn-sm" id="notifications-btn">Уведомления</button>
+      <button class="btn btn-outline-light btn-sm" id="change-password-btn">Сменить пароль</button>
+      <button class="btn btn-outline-light btn-sm" id="logout-btn">Выйти</button>
     </div>
   </div>
 </header>
@@ -36,6 +38,8 @@
 </div>
 
 <script src="/assets/js/api.js"></script>
+<script src="/assets/js/schedule.js"></script>
+<script src="/assets/js/common.js"></script>
 <script src="/assets/js/parent.js"></script>
 </body>
 </html>

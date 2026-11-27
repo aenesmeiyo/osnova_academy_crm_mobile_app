@@ -1,11 +1,9 @@
-// Начальные данные: если файла data/db.json ещё нет, он будет создан
-// с этим содержимым при первом запуске сервера. Дальше все изменения
-// (новые пользователи, заявки, посещаемость и т.д.) сохраняются в
-// data/db.json и переживают перезапуск сервера — этот файл больше не
-// используется, пока вы вручную не удалите data/db.json.
+// Начальные данные: если в базе ещё нет ни одного пользователя, при
+// первом запуске создаются администратор, филиалы и программы.
 
 const crypto = require("crypto");
 const db = require("./db");
+const config = require("./config");
 const { hashPassword } = require("./lib/crypto-utils");
 
 const BRANCHES_SEED = [
@@ -25,88 +23,85 @@ const BRANCHES_SEED = [
   { id: "b14", title: "ФИЛИАЛ Дошкольное отделение \"Гномик\" Московская область, г.о. Ленинский, с. Молоково, б-р. Ново-Молоковский, д. 17", location: "", name: "ФИЛИАЛ Дошкольное отделение \"Гномик\" Московская область, г.о. Ленинский, с. Молоково, б-р. Ново-Молоковский, д. 17", schedule: "Вторник/Пятница \n1 группа - 16:00-16:30\n1 группа - 16:40-17:10" },
 ];
 
+const PROGRAMS_SEED = [
+  {
+    title: "Дошкольная группа",
+    ageRange: "4–6 лет",
+    price: 3500,
+    period: "в месяц",
+    description: "Первое знакомство с мячом: базовая техника, координация, игра в команде.",
+    features: ["2 тренировки в неделю", "Группы до 12 детей", "Форма для тренировок включена"],
+  },
+  {
+    title: "Юниоры",
+    ageRange: "7–10 лет",
+    price: 4000,
+    period: "в месяц",
+    description: "Развитие техники и тактики, первые товарищеские матчи.",
+    features: ["2–3 тренировки в неделю", "Товарищеские игры", "Индивидуальный прогресс с тренером"],
+  },
+  {
+    title: "Продвинутая группа",
+    ageRange: "11–14 лет",
+    price: 4500,
+    period: "в месяц",
+    description: "Углублённая подготовка для тех, кто нацелен на результат.",
+    features: ["3 тренировки в неделю", "Участие в турнирах", "Физическая подготовка"],
+  },
+];
+
 async function ensureSeed() {
-  if (db.dbFileExists()) return false;
+  const { n } = await db.one("SELECT count(*)::int AS n FROM users");
+  if (n > 0) return false;
 
-  const now = new Date().toISOString();
-  const adminId = crypto.randomUUID();
-  const trainerId = crypto.randomUUID();
-  const groupId = crypto.randomUUID();
+  // В production не создаём демо-аккаунты с известными паролями:
+  // пароль администратора генерируется случайно и выводится один раз.
+  const adminPassword = config.isProd ? crypto.randomBytes(12).toString("base64url") : "admin123";
 
-  const [adminHash, trainerHash] = await Promise.all([
-    hashPassword("admin123"),
-    hashPassword("trener123"),
-  ]);
+  await db.tx(async (t) => {
+    const admin = await t.one(
+      `INSERT INTO users (username, password_hash, role, fio) VALUES ('admin', $1, 'admin', 'Администратор академии') RETURNING id`,
+      [await hashPassword(adminPassword)]
+    );
 
-  const data = {
-    users: [
-      {
-        id: adminId,
-        username: "admin",
-        passwordHash: adminHash,
-        role: "admin",
-        fio: "Администратор академии",
-        phone: "",
-        createdAt: now,
-      },
-      {
-        id: trainerId,
-        username: "trener1",
-        passwordHash: trainerHash,
-        role: "trainer",
-        fio: "Тренер (демо)",
-        phone: "",
-        createdAt: now,
-      },
-    ],
-    branches: BRANCHES_SEED,
-    groups: [
-      {
-        id: groupId,
-        name: "Дошкольники 5–6 лет",
-        branchId: "b12",
-        trainerId: trainerId,
-      },
-    ],
-    children: [],
-    applications: [],
-    attendance: [],
-    payments: [],
-    programs: [
-      {
-        id: crypto.randomUUID(),
-        title: "Дошкольная группа",
-        ageRange: "4–6 лет",
-        price: 3500,
-        period: "в месяц",
-        description: "Первое знакомство с мячом: базовая техника, координация, игра в команде.",
-        features: ["2 тренировки в неделю", "Группы до 12 детей", "Форма для тренировок включена"],
-        order: 1,
-      },
-      {
-        id: crypto.randomUUID(),
-        title: "Юниоры",
-        ageRange: "7–10 лет",
-        price: 4000,
-        period: "в месяц",
-        description: "Развитие техники и тактики, первые товарищеские матчи.",
-        features: ["2–3 тренировки в неделю", "Товарищеские игры", "Индивидуальный прогресс с тренером"],
-        order: 2,
-      },
-      {
-        id: crypto.randomUUID(),
-        title: "Продвинутая группа",
-        ageRange: "11–14 лет",
-        price: 4500,
-        period: "в месяц",
-        description: "Углублённая подготовка для тех, кто нацелен на результат.",
-        features: ["3 тренировки в неделю", "Участие в турнирах", "Физическая подготовка"],
-        order: 3,
-      },
-    ],
-  };
+    for (const b of BRANCHES_SEED) {
+      await t.query("INSERT INTO branches (id, title, location, schedule) VALUES ($1, $2, $3, $4)", [
+        b.id,
+        b.title,
+        b.location,
+        b.schedule,
+      ]);
+    }
 
-  db.ensureDbFile(data);
+    for (const [i, p] of PROGRAMS_SEED.entries()) {
+      await t.query(
+        `INSERT INTO programs (title, age_range, price, period, description, features, sort_order)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [p.title, p.ageRange, p.price, p.period, p.description, JSON.stringify(p.features), i + 1]
+      );
+    }
+
+    if (!config.isProd) {
+      const trainer = await t.one(
+        `INSERT INTO users (username, password_hash, role, fio) VALUES ('trener1', $1, 'trainer', 'Тренер (демо)') RETURNING id`,
+        [await hashPassword("trener123")]
+      );
+      const group = await t.one(
+        "INSERT INTO groups (name, branch_id, trainer_id) VALUES ('Дошкольники 5–6 лет', 'b12', $1) RETURNING id",
+        [trainer.id]
+      );
+      await t.query(
+        `INSERT INTO schedule_slots (group_id, weekday, start_time, end_time) VALUES ($1, 2, '15:00', '15:30'), ($1, 4, '15:00', '15:30')`,
+        [group.id]
+      );
+    }
+    return admin;
+  });
+
+  console.log("База данных пустая — созданы начальные данные.");
+  console.log(`  Администратор: admin / ${adminPassword}`);
+  if (config.isProd) console.log("  Сразу войдите и смените этот пароль!");
+  else console.log("  Тренер:        trener1 / trener123");
   return true;
 }
 

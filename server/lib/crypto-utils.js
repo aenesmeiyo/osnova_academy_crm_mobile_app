@@ -1,5 +1,5 @@
-// Пароли и подписанные токены сессии — только на встроенном модуле crypto
-// Node.js. Внешние библиотеки (bcrypt, jsonwebtoken) не используются
+// Пароли и токены сессии — только на встроенном модуле crypto
+// Node.js. Внешние библиотеки (bcrypt) не используются
 // намеренно, чтобы установка проекта не зависела от нативной сборки
 // пакетов и всегда проходила гладко на любой машине.
 
@@ -32,44 +32,14 @@ function verifyPassword(plain, stored) {
   });
 }
 
-function base64url(str) {
-  return Buffer.from(str, "utf-8")
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
+// Токен сессии — 32 случайных байта. Клиенту отдаём сам токен, в базе
+// храним только его SHA-256: украденная копия базы не даёт войти.
+function generateToken() {
+  return crypto.randomBytes(32).toString("base64url");
 }
 
-function base64urlDecode(str) {
-  let s = str.replace(/-/g, "+").replace(/_/g, "/");
-  while (s.length % 4) s += "=";
-  return Buffer.from(s, "base64").toString("utf-8");
+function hashToken(token) {
+  return crypto.createHash("sha256").update(String(token)).digest("hex");
 }
 
-function signToken(payload, secret, expiresInSec = 30 * 24 * 3600) {
-  const body = { ...payload, exp: Math.floor(Date.now() / 1000) + expiresInSec };
-  const payloadB64 = base64url(JSON.stringify(body));
-  const sig = crypto.createHmac("sha256", secret).update(payloadB64).digest("hex");
-  return `${payloadB64}.${sig}`;
-}
-
-function verifyToken(token, secret) {
-  if (!token || typeof token !== "string" || !token.includes(".")) return null;
-  const [payloadB64, sig] = token.split(".");
-  if (!payloadB64 || !sig) return null;
-  const expected = crypto.createHmac("sha256", secret).update(payloadB64).digest("hex");
-  const sigBuf = Buffer.from(sig, "hex");
-  const expBuf = Buffer.from(expected, "hex");
-  if (sigBuf.length !== expBuf.length) return null;
-  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
-  let payload;
-  try {
-    payload = JSON.parse(base64urlDecode(payloadB64));
-  } catch (e) {
-    return null;
-  }
-  if (payload.exp && Math.floor(Date.now() / 1000) > payload.exp) return null;
-  return payload;
-}
-
-module.exports = { hashPassword, verifyPassword, signToken, verifyToken };
+module.exports = { hashPassword, verifyPassword, generateToken, hashToken };

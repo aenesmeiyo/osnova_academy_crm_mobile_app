@@ -33,8 +33,10 @@ class Router {
       const m = route.regex.exec(pathname);
       if (m) {
         const params = {};
+        // Путь уже декодирован в index.js — повторный decodeURIComponent
+        // мог бы бросить исключение на символе «%».
         route.paramNames.forEach((name, i) => {
-          params[name] = decodeURIComponent(m[i + 1]);
+          params[name] = m[i + 1];
         });
         return { handler: route.handler, params };
       }

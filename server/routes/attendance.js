@@ -1,26 +1,27 @@
-const crypto = require("crypto");
 const db = require("../db");
-const { sendJson } = require("../lib/http");
+const v = require("../lib/validate");
+const { sendJson, badRequest, forbidden, notFound } = require("../lib/http");
 const { withAuth } = require("../lib/auth-helpers");
+const { assertGroupAccess } = require("../lib/access");
+const { todayLocal, daysBetween } = require("../lib/dates");
+const { audit } = require("../lib/audit");
+const { notify, formatDay } = require("../lib/notify");
 
-function isGroupOwnedByTrainer(data, groupId, trainerId) {
-  const g = (data.groups || []).find((x) => x.id === groupId);
-  return !!g && g.trainerId === trainerId;
-}
+// Тренер может отмечать и исправлять посещаемость только за последние
+// TRAINER_EDIT_DAYS дней. Более старые отметки меняет только администратор —
+// так задним числом нельзя «подправить» историю.
+const TRAINER_EDIT_DAYS = 14;
 
 module.exports = function registerAttendanceRoutes(router) {
-  // Отметки за конкретную группу и дату (для отображения формы отметки).
+  // Отметки за конкретную группу и дату: { childId: true/false }.
   router.get(
     "/attendance",
     withAuth(["admin", "trainer"], async (req, res, params, user) => {
-      const { groupId, date } = req.query || {};
-      if (!groupId || !date) throw new Error("Укажите группу и дату");
-      const data = await db.readAll();
-      if (user.role === "trainer" && !isGroupOwnedByTrainer(data, groupId, user.id)) {
-        return sendJson(res, 403, { error: "Это не ваша группа" });
-      }
-      const entry = (data.attendance || []).find((a) => a.groupId === groupId && a.date === date);
-      sendJson(res, 200, entry ? entry.records : {});
+      const groupId = v.id(req.query.groupId, "группа");
+      const date = v.date(req.query.date, "Дата");
+      await assertGroupAccess(user, groupId);
+      const rows = await db.many("SELECT child_id, present FROM attendance WHERE group_id = $1 AND date = $2", [groupId, date]);
+      sendJson(res, 200, Object.fromEntries(rows.map((r) => [r.child_id, r.present])));
     })
   );
 
@@ -28,22 +29,16 @@ module.exports = function registerAttendanceRoutes(router) {
   router.get(
     "/attendance/history",
     withAuth(["admin", "trainer"], async (req, res, params, user) => {
-      const { groupId } = req.query || {};
-      if (!groupId) throw new Error("Укажите группу");
-      const data = await db.readAll();
-      if (user.role === "trainer" && !isGroupOwnedByTrainer(data, groupId, user.id)) {
-        return sendJson(res, 403, { error: "Это не ваша группа" });
-      }
-      const total = (data.children || []).filter((c) => c.groupId === groupId).length;
-      const entries = (data.attendance || [])
-        .filter((a) => a.groupId === groupId)
-        .map((a) => ({
-          date: a.date,
-          present: Object.values(a.records || {}).filter(Boolean).length,
-          total,
-        }))
-        .sort((a, b) => (a.date < b.date ? 1 : -1));
-      sendJson(res, 200, entries);
+      const groupId = v.id(req.query.groupId, "группа");
+      await assertGroupAccess(user, groupId);
+      const rows = await db.many(
+        `SELECT a.date, count(*) FILTER (WHERE a.present)::int AS present,
+                (SELECT count(*)::int FROM children c WHERE c.group_id = $1) AS total
+           FROM attendance a WHERE a.group_id = $1
+          GROUP BY a.date ORDER BY a.date DESC LIMIT 200`,
+        [groupId]
+      );
+      sendJson(res, 200, rows);
     })
   );
 
@@ -51,31 +46,61 @@ module.exports = function registerAttendanceRoutes(router) {
   router.post(
     "/attendance",
     withAuth(["admin", "trainer"], async (req, res, params, user) => {
-      const { groupId, date, records } = req.body || {};
-      if (!groupId || !date || !records || typeof records !== "object") {
-        throw new Error("Недостаточно данных для сохранения");
+      const groupId = v.id(req.body.groupId, "группа");
+      const date = v.date(req.body.date, "Дата");
+      const records = req.body.records;
+      if (!records || typeof records !== "object" || Array.isArray(records)) {
+        throw badRequest("Недостаточно данных для сохранения");
       }
-      const result = await db.transact((data) => {
-        if (user.role === "trainer" && !isGroupOwnedByTrainer(data, groupId, user.id)) {
-          throw new Error("Это не ваша группа");
+      await assertGroupAccess(user, groupId);
+
+      const age = daysBetween(date, todayLocal());
+      if (age < 0) throw badRequest("Нельзя отмечать посещаемость на будущую дату");
+      if (user.role === "trainer" && age > TRAINER_EDIT_DAYS) {
+        throw forbidden(`Тренер может менять отметки только за последние ${TRAINER_EDIT_DAYS} дней — обратитесь к администратору`);
+      }
+
+      // Отмечать можно только детей, которые действительно состоят в этой группе.
+      const roster = await db.many("SELECT id, fio, parent_user_id FROM children WHERE group_id = $1", [groupId]);
+      const rosterIds = new Set(roster.map((c) => c.id));
+      const entries = Object.entries(records);
+      for (const [childId, present] of entries) {
+        if (!rosterIds.has(childId)) throw badRequest("В отметках есть ребёнок не из этой группы");
+        if (typeof present !== "boolean") throw badRequest("Отметка должна быть true или false");
+      }
+
+      const before = await db.many("SELECT child_id, present FROM attendance WHERE group_id = $1 AND date = $2", [groupId, date]);
+      const previous = new Map(before.map((r) => [r.child_id, r.present]));
+
+      await db.tx(async (t) => {
+        for (const [childId, present] of entries) {
+          await t.query(
+            `INSERT INTO attendance (group_id, date, child_id, present, marked_by, marked_at)
+             VALUES ($1, $2, $3, $4, $5, now())
+             ON CONFLICT (group_id, date, child_id) DO UPDATE
+               SET present = EXCLUDED.present, marked_by = EXCLUDED.marked_by, marked_at = now()`,
+            [groupId, date, childId, present, user.id]
+          );
         }
-        data.attendance = data.attendance || [];
-        let entry = data.attendance.find((a) => a.groupId === groupId && a.date === date);
-        if (!entry) {
-          entry = {
-            id: crypto.randomUUID(),
-            groupId,
-            date,
-            records: {},
-          };
-          data.attendance.push(entry);
-        }
-        entry.records = records;
-        entry.markedBy = user.id;
-        entry.markedAt = new Date().toISOString();
-        return entry;
       });
-      sendJson(res, 200, result);
+      // Родителю — уведомление, только если отметка его ребёнка действительно
+      // поменялась (повторное сохранение того же списка не спамит).
+      const group = await db.one("SELECT name FROM groups WHERE id = $1", [groupId]);
+      const byId = new Map(roster.map((c) => [c.id, c]));
+      for (const [childId, present] of entries) {
+        const child = byId.get(childId);
+        if (!child.parent_user_id || previous.get(childId) === present) continue;
+        // Об отсутствии тоже сообщаем: родитель сразу узнает, если ребёнок
+        // ушёл на тренировку, но до неё не дошёл.
+        notify([child.parent_user_id], {
+          kind: present ? "attendance_present" : "attendance_absent",
+          title: present ? `${child.fio} на тренировке` : `${child.fio} отмечен(а) отсутствующим`,
+          body: `${group.name}, ${formatDay(date)}`,
+          data: { childId, groupId, date },
+        });
+      }
+      audit(req, user, "mark", "attendance", groupId, { date, present: entries.filter(([, p]) => p).length, total: entries.length });
+      sendJson(res, 200, { groupId, date, records, markedBy: user.id });
     })
   );
 
@@ -84,20 +109,19 @@ module.exports = function registerAttendanceRoutes(router) {
   router.get(
     "/attendance/child/:childId",
     withAuth(["admin", "trainer", "parent"], async (req, res, params, user) => {
-      const data = await db.readAll();
-      const child = (data.children || []).find((c) => c.id === params.childId);
-      if (!child) throw new Error("Ребёнок не найден");
-      if (user.role === "parent" && child.parentUserId !== user.id) {
-        return sendJson(res, 403, { error: "Доступ запрещён" });
+      const childId = v.id(params.childId, "ребёнок");
+      const child = await db.one("SELECT id, group_id, parent_user_id FROM children WHERE id = $1", [childId]);
+      if (!child) throw notFound("Ребёнок не найден");
+      if (user.role === "parent" && child.parent_user_id !== user.id) throw forbidden();
+      if (user.role === "trainer") {
+        if (!child.group_id) throw forbidden();
+        await assertGroupAccess(user, child.group_id);
       }
-      if (user.role === "trainer" && !isGroupOwnedByTrainer(data, child.groupId, user.id)) {
-        return sendJson(res, 403, { error: "Доступ запрещён" });
-      }
-      const entries = (data.attendance || [])
-        .filter((a) => a.groupId === child.groupId)
-        .map((a) => ({ date: a.date, present: !!(a.records && a.records[child.id]) }))
-        .sort((a, b) => (a.date < b.date ? 1 : -1));
-      sendJson(res, 200, entries);
+      const rows = await db.many(
+        `SELECT a.date, a.present FROM attendance a WHERE a.child_id = $1 ORDER BY a.date DESC LIMIT 200`,
+        [childId]
+      );
+      sendJson(res, 200, rows);
     })
   );
 };

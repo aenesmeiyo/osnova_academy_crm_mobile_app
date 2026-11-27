@@ -28,7 +28,9 @@ function serveStatic(req, res, publicDir, pathname) {
   const rel = pathname === "/" ? "/index.html" : pathname;
   const safePath = path.normalize(path.join(publicDir, rel));
 
-  if (!safePath.startsWith(publicDir)) {
+  // Проверяем именно «внутри папки public», а не просто общий префикс
+  // строки: иначе путь вроде /public-old/... тоже прошёл бы проверку.
+  if (!safePath.startsWith(publicDir + path.sep)) {
     res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Доступ запрещён");
     return;
@@ -43,6 +45,8 @@ function serveStatic(req, res, publicDir, pathname) {
     const ext = path.extname(safePath).toLowerCase();
     res.writeHead(200, {
       "Content-Type": CONTENT_TYPES[ext] || "application/octet-stream",
+      // HTML всегда перепроверяем, картинки и шрифты можно кэшировать.
+      "Cache-Control": ext === ".html" || ext === ".js" || ext === ".css" ? "no-cache" : "public, max-age=86400",
     });
     res.end(content);
   });

@@ -1,58 +1,59 @@
-const crypto = require("crypto");
 const db = require("../db");
-const { sendJson } = require("../lib/http");
+const v = require("../lib/validate");
+const { sendJson, badRequest, notFound } = require("../lib/http");
 const { withAuth, withPublic } = require("../lib/auth-helpers");
 const { hashPassword } = require("../lib/crypto-utils");
 const { getClientIp, isBlocked, recordFailure } = require("../lib/rate-limit");
+const { audit } = require("../lib/audit");
+const { notify, adminIds } = require("../lib/notify");
 
 const APPLY_LIMIT = { maxAttempts: 8, windowMs: 30 * 60 * 1000, blockMs: 30 * 60 * 1000 };
+const STATUSES = ["Новый", "В работе", "Принят", "Отказ"];
+const GENDERS = ["Мужской", "Женский"];
+
+const APP_COLUMNS = `id, num, created_at AS "createdAt", parent_fio AS "parentFio", child_fio AS "childFio",
+  gender, dob, phone, email, branch_id AS "branchId", status, comment,
+  enrolled_group_id AS "enrolledGroupId", enrolled_child_id AS "enrolledChildId",
+  consent_given AS "consentGiven", consent_at AS "consentAt"`;
 
 module.exports = function registerApplicationRoutes(router) {
-  // Публичная подача заявки — с домашней страницы, без входа в систему.
+  // Публичная подача заявки — с сайта или из приложения, без входа.
   router.post(
     "/applications",
     withPublic(async (req, res) => {
-      const ip = getClientIp(req);
-      const limitKey = `apply:${ip}`;
+      const limitKey = `apply:${getClientIp(req)}`;
       const blockStatus = isBlocked(limitKey);
       if (blockStatus.blocked) {
         res.setHeader("Retry-After", String(blockStatus.retryAfterSec));
         return sendJson(res, 429, { error: "Слишком много заявок подряд с вашего адреса. Попробуйте позже." });
       }
-
-      const { parentFio, childFio, gender, dob, phone, email, branchId, consent } = req.body || {};
-      if (!parentFio || !childFio || !gender || !dob || !phone || !branchId) {
-        recordFailure(limitKey, APPLY_LIMIT);
-        return sendJson(res, 400, { error: "Заполните обязательные поля" });
-      }
-      if (consent !== true) {
-        recordFailure(limitKey, APPLY_LIMIT);
-        return sendJson(res, 400, { error: "Нужно согласие на обработку персональных данных" });
-      }
+      // Каждая попытка (и удачная тоже) считается — защита от спама заявками.
       recordFailure(limitKey, APPLY_LIMIT);
-      const app = await db.transact((data) => {
-        data.applications = data.applications || [];
-        const maxNum = data.applications.reduce((m, a) => Math.max(m, a.num || 0), 0);
-        const record = {
-          id: crypto.randomUUID(),
-          num: maxNum + 1,
-          createdAt: new Date().toISOString(),
-          parentFio: String(parentFio).trim(),
-          childFio: String(childFio).trim(),
-          gender,
-          dob,
-          phone: String(phone).trim(),
-          email: (email || "").trim(),
-          branchId,
-          status: "Новый",
-          comment: "",
-          enrolledGroupId: "",
-          enrolledChildId: "",
-          consentGiven: true,
-          consentAt: new Date().toISOString(),
-        };
-        data.applications.push(record);
-        return record;
+
+      const b = req.body;
+      const parentFio = v.str(b.parentFio, "ФИО родителя", { max: 120, required: true });
+      const childFio = v.str(b.childFio, "ФИО ребёнка", { max: 120, required: true });
+      const gender = v.oneOf(b.gender, "Пол ребёнка", GENDERS);
+      const dob = v.date(b.dob, "Дата рождения");
+      const phone = v.phone(b.phone, "Телефон", { required: true });
+      const email = v.email(b.email);
+      const branchId = v.id(b.branchId, "филиал");
+      if (b.consent !== true) throw badRequest("Нужно согласие на обработку персональных данных");
+
+      const branch = await db.one("SELECT id FROM branches WHERE id = $1", [branchId]);
+      if (!branch) throw badRequest("Выбранный филиал не найден");
+
+      const app = await db.one(
+        `INSERT INTO applications (parent_fio, child_fio, gender, dob, phone, email, branch_id, consent_given, consent_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, true, now()) RETURNING num`,
+        [parentFio, childFio, gender, dob, phone, email, branchId]
+      );
+      // Администраторам — уведомление, чтобы быстрее перезвонить родителю.
+      notify(await adminIds(), {
+        kind: "application",
+        title: `Новая заявка №${app.num}`,
+        body: `${childFio} — ${parentFio}, ${phone}`,
+        data: { num: app.num },
       });
       sendJson(res, 200, { ok: true, num: app.num });
     })
@@ -61,23 +62,28 @@ module.exports = function registerApplicationRoutes(router) {
   router.get(
     "/applications",
     withAuth(["admin"], async (req, res) => {
-      const data = await db.readAll();
-      const list = (data.applications || []).slice().sort((a, b) => b.num - a.num);
-      sendJson(res, 200, list);
+      sendJson(res, 200, await db.many(`SELECT ${APP_COLUMNS} FROM applications ORDER BY num DESC`));
     })
   );
 
   router.patch(
     "/applications/:id",
-    withAuth(["admin"], async (req, res, params) => {
-      const { status, comment } = req.body || {};
-      const app = await db.transact((data) => {
-        const a = (data.applications || []).find((x) => x.id === params.id);
-        if (!a) throw new Error("Заявка не найдена");
-        if (status !== undefined) a.status = status;
-        if (comment !== undefined) a.comment = comment;
-        return a;
-      });
+    withAuth(["admin"], async (req, res, params, user) => {
+      const id = v.id(params.id);
+      const { status, comment } = req.body;
+      const app = await db.one(
+        `UPDATE applications SET
+           status = COALESCE($2, status),
+           comment = COALESCE($3, comment)
+         WHERE id = $1 RETURNING ${APP_COLUMNS}`,
+        [
+          id,
+          status === undefined ? null : v.oneOf(status, "Статус", STATUSES),
+          comment === undefined ? null : v.str(comment, "Комментарий", { max: 2000, multiline: true }),
+        ]
+      );
+      if (!app) throw notFound("Заявка не найдена");
+      audit(req, user, "update", "application", id, { status, comment: comment !== undefined });
       sendJson(res, 200, app);
     })
   );
@@ -86,76 +92,62 @@ module.exports = function registerApplicationRoutes(router) {
   // создать аккаунт родителя (или привязать к уже существующему по телефону).
   router.post(
     "/applications/:id/accept",
-    withAuth(["admin"], async (req, res, params) => {
-      const { groupId, createParentAccount, parentUsername, parentPassword } = req.body || {};
-      if (!groupId) throw new Error("Укажите группу для зачисления");
-
-      let newAccountPasswordHash = null;
+    withAuth(["admin"], async (req, res, params, user) => {
+      const id = v.id(params.id);
+      const groupId = v.id(req.body.groupId, "группа");
+      const createParentAccount = v.bool(req.body.createParentAccount);
+      let parentUsername = null;
+      let parentPassword = null;
+      let passwordHash = null;
       if (createParentAccount) {
-        if (!parentUsername || !parentPassword) {
-          throw new Error("Укажите логин и пароль для аккаунта родителя");
-        }
-        if (String(parentPassword).length < 4) {
-          throw new Error("Пароль слишком короткий (минимум 4 символа)");
-        }
-        newAccountPasswordHash = await hashPassword(parentPassword);
+        parentUsername = v.username(req.body.parentUsername);
+        parentPassword = v.password(req.body.parentPassword);
+        passwordHash = await hashPassword(parentPassword);
       }
 
-      const result = await db.transact((data) => {
-        const app = (data.applications || []).find((a) => a.id === params.id);
-        if (!app) throw new Error("Заявка не найдена");
-        const group = (data.groups || []).find((g) => g.id === groupId);
-        if (!group) throw new Error("Группа не найдена");
+      const result = await db.tx(async (t) => {
+        // FOR UPDATE — две одновременные попытки принять одну заявку не создадут двух детей.
+        const app = await t.one("SELECT * FROM applications WHERE id = $1 FOR UPDATE", [id]);
+        if (!app) throw notFound("Заявка не найдена");
+        if (app.status === "Принят") throw badRequest("Эта заявка уже принята");
+        const group = await t.one("SELECT id FROM groups WHERE id = $1", [groupId]);
+        if (!group) throw badRequest("Группа не найдена");
 
-        let parentUserId = "";
-        const existingParent = (data.users || []).find(
-          (u) => u.role === "parent" && u.phone && u.phone === app.phone
+        const existingParent = await t.one(
+          "SELECT id FROM users WHERE role = 'parent' AND phone <> '' AND phone = $1 LIMIT 1",
+          [app.phone]
         );
-        if (existingParent) parentUserId = existingParent.id;
+        let parentUserId = existingParent ? existingParent.id : null;
 
         let createdAccount = null;
         if (!parentUserId && createParentAccount) {
-          const taken = (data.users || []).some(
-            (u) => u.username.toLowerCase() === String(parentUsername).toLowerCase()
+          const taken = await t.one("SELECT 1 FROM users WHERE lower(username) = lower($1)", [parentUsername]);
+          if (taken) throw badRequest("Такой логин уже занят — выберите другой");
+          const parentUser = await t.one(
+            `INSERT INTO users (username, password_hash, role, fio, phone) VALUES ($1, $2, 'parent', $3, $4) RETURNING id`,
+            [parentUsername, passwordHash, app.parent_fio, app.phone]
           );
-          if (taken) throw new Error("Такой логин уже занят — выберите другой");
-          const parentUser = {
-            id: crypto.randomUUID(),
-            username: parentUsername,
-            passwordHash: newAccountPasswordHash,
-            role: "parent",
-            fio: app.parentFio,
-            phone: app.phone,
-            createdAt: new Date().toISOString(),
-          };
-          data.users = data.users || [];
-          data.users.push(parentUser);
           parentUserId = parentUser.id;
           createdAccount = { username: parentUsername, password: parentPassword };
         }
 
-        const child = {
-          id: crypto.randomUUID(),
-          fio: app.childFio,
-          dob: app.dob,
-          gender: app.gender,
-          phone: app.phone,
-          parentFio: app.parentFio,
-          email: app.email,
-          groupId,
-          parentUserId,
-          applicationId: app.id,
-        };
-        data.children = data.children || [];
-        data.children.push(child);
+        const child = await t.one(
+          `INSERT INTO children (fio, dob, gender, phone, parent_fio, email, group_id, parent_user_id, application_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           RETURNING id, fio, dob, gender, phone, parent_fio AS "parentFio", email,
+                     group_id AS "groupId", COALESCE(parent_user_id, '') AS "parentUserId", application_id AS "applicationId"`,
+          [app.child_fio, app.dob, app.gender, app.phone, app.parent_fio, app.email, groupId, parentUserId, app.id]
+        );
 
-        app.status = "Принят";
-        app.enrolledGroupId = groupId;
-        app.enrolledChildId = child.id;
-
-        return { child, application: app, createdAccount, linkedExistingParent: !!existingParent };
+        const application = await t.one(
+          `UPDATE applications SET status = 'Принят', enrolled_group_id = $2, enrolled_child_id = $3
+           WHERE id = $1 RETURNING ${APP_COLUMNS}`,
+          [app.id, groupId, child.id]
+        );
+        return { child, application, createdAccount, linkedExistingParent: !!existingParent };
       });
 
+      audit(req, user, "accept", "application", id, { childId: result.child.id, groupId });
       sendJson(res, 200, { ok: true, ...result });
     })
   );
